@@ -1,0 +1,503 @@
+import { Response } from 'express';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { eq } from 'drizzle-orm';
+import { db } from '../config/database.js';
+import { users, userPreferences } from '../models/index.js';
+import { AuthRequest } from '../types/index.js';
+import { successResponse, errorResponse } from '../utils/helpers.js';
+import { asyncHandler } from '../middleware/errorHandler.js';
+import emailService from '../services/emailService.js';
+import smsService from '../services/smsService.js';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
+
+// In-memory OTP stores
+interface OtpEntry {
+    otp: string;
+    expiresAt: Date;
+    verified: boolean;
+}
+const emailOtpStore = new Map<string, OtpEntry>(); // keyed by email
+const smsOtpStore = new Map<string, OtpEntry>();   // keyed by phone number
+
+// Cleanup expired entries every 10 minutes
+setInterval(() => {
+    const now = new Date();
+    for (const [key, val] of emailOtpStore.entries()) {
+        if (val.expiresAt < now) emailOtpStore.delete(key);
+    }
+    for (const [key, val] of smsOtpStore.entries()) {
+        if (val.expiresAt < now) smsOtpStore.delete(key);
+    }
+}, 10 * 60 * 1000);
+
+// Register new user (Legacy/Standard)
+export const register = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { email, password, name, phoneNumber } = req.body;
+
+    // Check if user exists
+    const [existingUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+    if (existingUser) {
+        errorResponse(res, 'Email already registered', 409);
+        return;
+    }
+
+    // Hash password
+    const hashedPassword = await bcrypt.hash(password, 12);
+
+    // Create user
+    const [result] = await db.insert(users).values({
+        email,
+        password: hashedPassword,
+        name,
+        phoneNumber,
+        role: 'user',
+        unsubscribeToken: (await import('crypto')).randomBytes(32).toString('hex'),
+    });
+
+    const userId = (result as any).insertId;
+
+    // Create default preferences
+    await db.insert(userPreferences).values({
+        userId,
+    });
+
+    // Generate token
+    const token = jwt.sign(
+        { userId, email, role: 'user' },
+        JWT_SECRET as jwt.Secret,
+        { expiresIn: JWT_EXPIRES_IN as any }
+    );
+
+    successResponse(res, { token, user: { id: userId, email, name, role: 'user', phoneNumber } }, 'Registration successful', 201);
+});
+
+// Login
+export const login = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { email, password } = req.body;
+
+    const [user] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+    if (!user) {
+        console.warn(`Login failed: User not found for email ${email}`);
+        errorResponse(res, 'Invalid credentials', 401);
+        return;
+    }
+
+    if (!user.isActive) {
+        console.warn(`Login failed: User ${user.id} is inactive`);
+        errorResponse(res, 'Account is deactivated', 401);
+        return;
+    }
+
+    console.log(`Attempting login for user: ${user.id} (${user.email})`);
+
+    try {
+        const isMatch = await bcrypt.compare(password, user.password);
+        if (!isMatch) {
+            console.warn(`Login failed: Invalid password for user ${user.id}`);
+            errorResponse(res, 'Invalid credentials', 401);
+            return;
+        }
+
+        // Update last login
+        await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, user.id));
+
+        // Generate token
+        const token = jwt.sign(
+            { userId: user.id, email: user.email, role: user.role },
+            JWT_SECRET as jwt.Secret,
+            { expiresIn: JWT_EXPIRES_IN as any }
+        );
+
+        console.log(`Login successful for user ${user.id}`);
+
+        successResponse(res, {
+            token,
+            user: {
+                id: user.id,
+                email: user.email,
+                name: user.name,
+                role: user.role,
+            },
+        }, 'Login successful');
+    } catch (error) {
+        console.error('Login error:', error);
+        throw error; // Let the global error handler handle it
+    }
+});
+
+// Get profile
+export const getProfile = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const user = req.user!;
+
+    const [preferences] = await db
+        .select()
+        .from(userPreferences)
+        .where(eq(userPreferences.userId, user.id))
+        .limit(1);
+
+    successResponse(res, {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        isActive: user.isActive,
+        preferences,
+    });
+});
+
+// Update profile
+export const updateProfile = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const user = req.user!;
+    const { name, email } = req.body;
+
+    const updates: Record<string, string> = {};
+    if (name) updates.name = name;
+    if (email) updates.email = email;
+    if (req.body.phoneNumber !== undefined) updates.phoneNumber = req.body.phoneNumber;
+
+    if (Object.keys(updates).length > 0) {
+        await db.update(users).set(updates).where(eq(users.id, user.id));
+    }
+
+    successResponse(res, updates, 'Profile updated');
+});
+
+// Update preferences
+export const updatePreferences = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const user = req.user!;
+    const preferences = req.body;
+
+    await db.update(userPreferences).set(preferences).where(eq(userPreferences.userId, user.id));
+
+    successResponse(res, preferences, 'Preferences updated');
+});
+
+// Change password
+export const changePassword = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const user = req.user!;
+    const { currentPassword, newPassword } = req.body;
+
+    const [fullUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.id, user.id))
+        .limit(1);
+
+    const isMatch = await bcrypt.compare(currentPassword, fullUser.password);
+    if (!isMatch) {
+        errorResponse(res, 'Current password is incorrect', 400);
+        return;
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    await db.update(users).set({ password: hashedPassword }).where(eq(users.id, user.id));
+
+    successResponse(res, null, 'Password changed successfully');
+});
+
+// Logout
+export const logout = asyncHandler(async (_req: AuthRequest, res: Response): Promise<void> => {
+    successResponse(res, null, 'Logged out successfully');
+});
+
+// ============ OTP ENDPOINTS ============
+
+// Send Email OTP
+export const sendEmailOtp = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { email } = req.body;
+
+    // Check if email already registered
+    const [existingUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+    if (existingUser) {
+        errorResponse(res, 'Email already registered', 409);
+        return;
+    }
+
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+    emailOtpStore.set(email, { otp, expiresAt, verified: false });
+
+    // Send via email
+    const name = req.body.name || 'User';
+    const result = await emailService.sendOtpEmail(email, otp, name);
+
+    // Always log for development
+    console.log(`📧 Email OTP for ${email}: ${otp}`);
+
+    successResponse(res, { email, sent: result.success }, 'OTP sent to your email', 200);
+});
+
+// Verify Email OTP
+export const verifyEmailOtp = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { email, otp } = req.body;
+
+    const entry = emailOtpStore.get(email);
+
+    if (!entry) {
+        errorResponse(res, 'No OTP found. Please request a new one.', 400);
+        return;
+    }
+
+    if (new Date() > entry.expiresAt) {
+        emailOtpStore.delete(email);
+        errorResponse(res, 'OTP expired. Please request a new one.', 400);
+        return;
+    }
+
+    if (entry.otp !== otp) {
+        errorResponse(res, 'Invalid OTP.', 400);
+        return;
+    }
+
+    entry.verified = true;
+    successResponse(res, { email, verified: true }, 'Email verified successfully');
+});
+
+// Send SMS OTP via TextBee
+export const sendSmsOtp = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { phoneNumber, name } = req.body;
+
+    if (!phoneNumber) {
+        errorResponse(res, 'Phone number is required', 400);
+        return;
+    }
+
+    // Generate 6-digit OTP
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
+
+    // Store OTP
+    smsOtpStore.set(phoneNumber, { otp, expiresAt, verified: false });
+
+    // Send via TextBee
+    // Using a friendly format with name to look personal but professional
+    const message = name
+        ? `Hello ${name}, here is the code for your registration for Weather Alerting Agent: ${otp}`
+        : `Hello, here is the code for your registration for Weather Alerting Agent: ${otp}`;
+
+    const result = await smsService.sendSMS(phoneNumber, message);
+
+    // Always log for development
+    console.log(`📱 SMS OTP for ${phoneNumber}: ${otp}`);
+
+    successResponse(res, { phoneNumber, sent: result.success }, 'OTP sent to your phone', 200);
+});
+
+// Verify SMS OTP (server-side)
+export const verifySmsOtp = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { phoneNumber, otp } = req.body;
+
+    if (!phoneNumber || !otp) {
+        errorResponse(res, 'Phone number and OTP are required', 400);
+        return;
+    }
+
+    const entry = smsOtpStore.get(phoneNumber);
+
+    if (!entry) {
+        errorResponse(res, 'No OTP found. Please request a new one.', 400);
+        return;
+    }
+
+    if (new Date() > entry.expiresAt) {
+        smsOtpStore.delete(phoneNumber);
+        errorResponse(res, 'OTP expired. Please request a new one.', 400);
+        return;
+    }
+
+    if (entry.otp !== otp) {
+        errorResponse(res, 'Invalid OTP.', 400);
+        return;
+    }
+
+    entry.verified = true;
+    successResponse(res, { phoneNumber, verified: true }, 'Phone verified successfully');
+});
+
+// Complete Registration — requires Email OTP verified AND SMS OTP verified
+export const completeRegistration = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { name, email, password, phoneNumber, role = 'user' } = req.body;
+
+    // Only allow 'user' or 'manager' roles (prevent self-admin promotion)
+    const finalRole = ['user', 'manager'].includes(role) ? role : 'user';
+
+    // 1. Check Email OTP verified
+    const emailEntry = emailOtpStore.get(email);
+    if (!emailEntry || !emailEntry.verified) {
+        errorResponse(res, 'Email not verified. Please verify your email OTP first.', 400);
+        return;
+    }
+
+    // 2. Check SMS OTP verified
+    const smsEntry = smsOtpStore.get(phoneNumber);
+    if (!smsEntry || !smsEntry.verified) {
+        errorResponse(res, 'Phone not verified. Please verify your phone OTP first.', 400);
+        return;
+    }
+
+    // Check if user already exists
+    const [existingUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+    if (existingUser) {
+        errorResponse(res, 'Email already registered', 409);
+        return;
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 12);
+
+    const [result] = await db.insert(users).values({
+        email,
+        password: hashedPassword,
+        name,
+        phoneNumber,
+        role: finalRole as any,
+        unsubscribeToken: (await import('crypto')).randomBytes(32).toString('hex'),
+    });
+
+    const userId = (result as any).insertId;
+    await db.insert(userPreferences).values({ userId });
+
+    // Cleanup OTP entries
+    emailOtpStore.delete(email);
+    smsOtpStore.delete(phoneNumber);
+
+    const token = jwt.sign(
+        { userId, email, role: finalRole },
+        JWT_SECRET as jwt.Secret,
+        { expiresIn: JWT_EXPIRES_IN as any }
+    );
+
+    successResponse(res, { token, user: { id: userId, email, name, role: finalRole, phoneNumber } }, 'Registration successful', 201);
+});
+
+// Save FCM Token for push notifications
+export const saveFcmToken = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const user = req.user!;
+    const { fcmToken } = req.body;
+
+    if (!fcmToken) {
+        errorResponse(res, 'FCM token is required', 400);
+        return;
+    }
+
+    await db.update(users).set({ fcmToken }).where(eq(users.id, user.id));
+    successResponse(res, null, 'FCM token saved');
+});
+
+// Forgot Password
+const resetTokenStore = new Map<string, { userId: number; expiresAt: Date }>();
+
+export const forgotPassword = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { email } = req.body;
+
+    if (!email) {
+        errorResponse(res, 'Email is required', 400);
+        return;
+    }
+
+    const [user] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+    // Always return success to prevent email enumeration
+    if (!user) {
+        successResponse(res, null, 'If the email exists, a reset link has been sent.');
+        return;
+    }
+
+    // Generate reset token
+    const crypto = await import('crypto');
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+
+    resetTokenStore.set(resetToken, { userId: user.id, expiresAt });
+
+    // Cleanup expired tokens periodically
+    for (const [key, val] of resetTokenStore.entries()) {
+        if (val.expiresAt < new Date()) resetTokenStore.delete(key);
+    }
+
+    const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
+    const resetLink = `${clientUrl}/reset-password?token=${resetToken}`;
+
+    await emailService.sendEmail({
+        to: email,
+        subject: 'Password Reset Request',
+        text: `Hello ${user.name},\n\nYou requested a password reset. Click the link below to reset your password:\n\n${resetLink}\n\nThis link expires in 1 hour. If you did not request this, please ignore this email.\n\n— Weather Alerting Agent`,
+    });
+
+    successResponse(res, null, 'If the email exists, a reset link has been sent.');
+});
+
+// Reset Password (using token)
+export const resetPassword = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { token, newPassword } = req.body;
+
+    if (!token || !newPassword) {
+        errorResponse(res, 'Token and new password are required', 400);
+        return;
+    }
+
+    const entry = resetTokenStore.get(token);
+
+    if (!entry) {
+        errorResponse(res, 'Invalid or expired reset token', 400);
+        return;
+    }
+
+    if (new Date() > entry.expiresAt) {
+        resetTokenStore.delete(token);
+        errorResponse(res, 'Reset token has expired', 400);
+        return;
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 12);
+    await db.update(users).set({ password: hashedPassword }).where(eq(users.id, entry.userId));
+
+    resetTokenStore.delete(token);
+    successResponse(res, null, 'Password has been reset successfully');
+});
+
+export default {
+    register,
+    login,
+    getProfile,
+    updateProfile,
+    updatePreferences,
+    changePassword,
+    logout,
+    sendEmailOtp,
+    verifyEmailOtp,
+    sendSmsOtp,
+    verifySmsOtp,
+    completeRegistration,
+    saveFcmToken,
+    forgotPassword,
+    resetPassword,
+};
+
