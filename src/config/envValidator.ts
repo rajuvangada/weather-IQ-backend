@@ -51,7 +51,7 @@ export function validateEnv(): void {
     const missing: string[] = [];
 
     for (const varName of requiredVars) {
-        if (!process.env[varName]) {
+        if (process.env[varName] === undefined) {
             missing.push(varName);
         }
     }
