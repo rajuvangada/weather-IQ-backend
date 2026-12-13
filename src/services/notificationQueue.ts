@@ -25,16 +25,42 @@ class NotificationQueue {
         if (this.isInitialized) return;
 
         try {
-            this.queue = new Bull('notifications', REDIS_URL, {
-                defaultJobOptions: {
-                    attempts: 3,
-                    backoff: {
-                        type: 'exponential',
-                        delay: 2000,
-                    },
-                    removeOnComplete: 100,
-                    removeOnFail: 50,
+            const redisOpts = process.env.REDIS_URL || {
+                redis: {
+                    host: process.env.REDIS_HOST || 'localhost',
+                    port: parseInt(process.env.REDIS_PORT || '6379'),
+                    password: process.env.REDIS_PASSWORD || undefined,
+                    tls: (process.env.REDIS_TLS === 'true' || (process.env.REDIS_HOST && process.env.REDIS_HOST.includes('upstash.io'))) ? { rejectUnauthorized: false } : undefined,
                 },
+            };
+
+            this.queue = typeof redisOpts === 'string'
+                ? new Bull('notifications', redisOpts, {
+                    defaultJobOptions: {
+                        attempts: 3,
+                        backoff: {
+                            type: 'exponential',
+                            delay: 2000,
+                        },
+                        removeOnComplete: 100,
+                        removeOnFail: 50,
+                    },
+                })
+                : new Bull('notifications', {
+                    ...redisOpts,
+                    defaultJobOptions: {
+                        attempts: 3,
+                        backoff: {
+                            type: 'exponential',
+                            delay: 2000,
+                        },
+                        removeOnComplete: 100,
+                        removeOnFail: 50,
+                    },
+                });
+
+            this.queue.on('error', (error) => {
+                // Handle queue connection errors gracefully
             });
 
             this.queue.process(async (job) => {
@@ -248,6 +274,27 @@ class NotificationQueue {
                 (error as Error).message
             );
         }
+    }
+
+    /**
+     * Close the Bull queue and release its Redis connections.
+     * Safe to call when the queue never initialised.
+     */
+    async close(): Promise<void> {
+        if (!this.queue) return;
+        try {
+            await this.queue.close();
+        } catch (error) {
+            console.error('Error closing notification queue:', error);
+        } finally {
+            this.queue = null;
+            this.isInitialized = false;
+        }
+    }
+
+    /** True once the Bull queue is connected and processing. */
+    isReady(): boolean {
+        return this.isInitialized && this.queue !== null;
     }
 
     private isInQuietHours(current: string, start: string, end: string): boolean {

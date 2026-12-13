@@ -88,8 +88,8 @@ class MLService {
                 return predictions;
             }
             return null;
-        } catch (error) {
-            console.error('ML temperature prediction failed:', error);
+        } catch (error: any) {
+            console.warn('ML temperature prediction unavailable:', error?.message || 'Connection refused');
             return null;
         }
     }
@@ -116,8 +116,8 @@ class MLService {
                 return response.data.data;
             }
             return null;
-        } catch (error) {
-            console.error('ML severe weather prediction failed:', error);
+        } catch (error: any) {
+            console.warn('ML severe weather prediction unavailable:', error?.message || 'Connection refused');
             return null;
         }
     }
@@ -140,8 +140,8 @@ class MLService {
                 return response.data.data;
             }
             return null;
-        } catch (error) {
-            console.error('ML anomaly detection failed:', error);
+        } catch (error: any) {
+            console.warn('ML anomaly detection unavailable:', error?.message || 'Connection refused');
             return null;
         }
     }
@@ -161,8 +161,8 @@ class MLService {
                 return response.data.data;
             }
             return null;
-        } catch (error) {
-            console.error('ML trend analysis failed:', error);
+        } catch (error: any) {
+            console.warn('ML trend analysis unavailable:', error?.message || 'Connection refused');
             return null;
         }
     }
@@ -183,8 +183,8 @@ class MLService {
                 { timeout: this.timeout }
             );
             return response.data.success ? response.data.data : null;
-        } catch (error) {
-            console.error('ML precipitation prediction failed:', error);
+        } catch (error: any) {
+            console.warn('ML precipitation prediction unavailable:', error?.message || 'Connection refused');
             return null;
         }
     }
@@ -200,8 +200,8 @@ class MLService {
                 { timeout: this.timeout }
             );
             return response.data.success ? response.data.data : null;
-        } catch (error) {
-            console.error('ML wind prediction failed:', error);
+        } catch (error: any) {
+            console.warn('ML wind prediction unavailable:', error?.message || 'Connection refused');
             return null;
         }
     }

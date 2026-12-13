@@ -3,29 +3,53 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-const redisConfig = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379'),
-    password: process.env.REDIS_PASSWORD || undefined,
-    maxRetriesPerRequest: 3,
-    retryDelayOnFailover: 100,
-    lazyConnect: true,
-    retryStrategy(times: number) {
-        if (times > 3) {
-            return null; // Stop retrying after 3 attempts
-        }
-        return Math.min(times * 50, 2000);
-    },
-};
+let redisClient: Redis;
 
-export const redis = new Redis(redisConfig);
+const redisUrl = process.env.REDIS_URL;
+
+if (redisUrl) {
+    redisClient = new Redis(redisUrl, {
+        maxRetriesPerRequest: 3,
+        lazyConnect: true,
+        tls: redisUrl.startsWith('rediss://') ? { rejectUnauthorized: false } : undefined,
+        retryStrategy(times: number) {
+            if (times > 3) {
+                return null;
+            }
+            return Math.min(times * 50, 2000);
+        },
+    });
+} else {
+    const isTls = process.env.REDIS_TLS === 'true' ||
+        (process.env.REDIS_HOST && (process.env.REDIS_HOST.includes('upstash.io') || process.env.REDIS_HOST.includes('redis.cache.windows.net')));
+
+    const redisConfig = {
+        host: process.env.REDIS_HOST || 'localhost',
+        port: parseInt(process.env.REDIS_PORT || '6379'),
+        username: process.env.REDIS_USERNAME || undefined,
+        password: process.env.REDIS_PASSWORD || undefined,
+        tls: isTls ? { rejectUnauthorized: false } : undefined,
+        maxRetriesPerRequest: 3,
+        lazyConnect: true,
+        retryStrategy(times: number) {
+            if (times > 3) {
+                return null;
+            }
+            return Math.min(times * 50, 2000);
+        },
+    };
+
+    redisClient = new Redis(redisConfig);
+}
+
+export const redis = redisClient;
 
 redis.on('connect', () => {
     console.log('✅ Redis connected successfully');
 });
 
-redis.on('error', (err: Error) => {
-    console.error('❌ Redis connection error:', err.message);
+redis.on('error', (err: any) => {
+    console.error('❌ Redis connection error:', err?.message || err?.code || err);
 });
 
 // Cache utility functions
@@ -53,6 +77,15 @@ export const cache = {
             await redis.del(key);
         } catch (error) {
             console.error('Cache delete error:', error);
+        }
+    },
+
+    async ttl(key: string): Promise<number> {
+        try {
+            return await redis.ttl(key);
+        } catch (error) {
+            console.error('Cache ttl error:', error);
+            return -1;
         }
     },
 

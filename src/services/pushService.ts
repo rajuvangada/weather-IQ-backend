@@ -20,6 +20,10 @@ class PushService {
         notification: PushNotificationPayload
     ): Promise<{ success: boolean; error?: string }> {
         try {
+            if (!admin.apps.length) {
+                return { success: false, error: 'Firebase Admin not initialized' };
+            }
+
             // Look up user's FCM token
             const [user] = await db
                 .select({ fcmToken: users.fcmToken })
@@ -78,8 +82,10 @@ class PushService {
         try {
             const io = getIO();
 
-            // Emit to user-specific room
-            io.to(`user:${userId}`).emit('notification', {
+            // Emit to user-specific room.
+            // Room name must match the join in config/socket.ts (`user_<id>`).
+            // A colon here silently delivered to an empty room.
+            io.to(`user_${userId}`).emit('notification', {
                 type: 'weather_alert',
                 timestamp: new Date().toISOString(),
                 ...notification,
@@ -158,9 +164,9 @@ class PushService {
             data: { alertId: alert.id, severity: alert.severity },
         });
 
-        // WebSocket
+        // WebSocket — room name must match socket.ts `user_<id>`.
         const io = getIO();
-        io.to(`user:${userId}`).emit('new_alert', {
+        io.to(`user_${userId}`).emit('new_alert', {
             alert,
             timestamp: new Date().toISOString(),
         });
@@ -172,7 +178,8 @@ class PushService {
     async notifyWeatherUpdate(locationId: number, weatherData: Record<string, any>): Promise<void> {
         const io = getIO();
 
-        io.to(`location:${locationId}`).emit('weather_update', {
+        // Room name must match socket.ts `location_<id>`.
+        io.to(`location_${locationId}`).emit('weather_update', {
             locationId,
             weather: weatherData,
             timestamp: new Date().toISOString(),

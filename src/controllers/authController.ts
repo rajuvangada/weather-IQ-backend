@@ -1,6 +1,8 @@
 import { Response } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import axios from 'axios';
+import admin from '../config/firebase.js';
 import { eq } from 'drizzle-orm';
 import { db } from '../config/database.js';
 import { users, userPreferences } from '../models/index.js';
@@ -33,8 +35,14 @@ setInterval(() => {
     }
 }, 10 * 60 * 1000);
 
-// Register new user (Legacy/Standard)
+// Register new user (Legacy/Standard - disabled in production)
 export const register = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    // In production, reject direct unverified registration to enforce OTP completion
+    if (process.env.NODE_ENV === 'production') {
+        errorResponse(res, 'Direct registration is disabled in production. Please use OTP verification.', 403);
+        return;
+    }
+
     const { email, password, name, phoneNumber } = req.body;
 
     // Check if user exists
@@ -483,9 +491,183 @@ export const resetPassword = asyncHandler(async (req: AuthRequest, res: Response
     successResponse(res, null, 'Password has been reset successfully');
 });
 
+// Google Sign-In verification & account linking / provisioning
+export const googleAuth = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const { credential, idToken } = req.body;
+    const token = credential || idToken;
+
+    if (!token) {
+        errorResponse(res, 'Google credential token is required', 400);
+        return;
+    }
+
+    let payload: {
+        email: string;
+        name?: string;
+        sub?: string;
+        email_verified?: boolean | string;
+        picture?: string;
+    } | null = null;
+
+    try {
+        // 1. Verify Firebase ID Token (works for Google & Email/Password Firebase sign-ins)
+        if (admin.apps.length > 0) {
+            try {
+                const decoded = await admin.auth().verifyIdToken(token);
+                if (decoded && decoded.email) {
+                    payload = {
+                        email: decoded.email.toLowerCase(),
+                        name: decoded.name || decoded.email.split('@')[0],
+                        sub: decoded.uid,
+                        email_verified: decoded.email_verified ?? true,
+                        picture: decoded.picture,
+                    };
+                }
+            } catch (firebaseErr: any) {
+                console.log('Firebase verifyIdToken fallback check:', firebaseErr.message);
+            }
+        }
+
+        // 2. Fallback to Google's OAuth2 tokeninfo endpoint only if token is a raw Google OAuth id_token
+        if (!payload) {
+            const googleResponse = await axios.get(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`, {
+                timeout: 5000,
+            });
+            const data = googleResponse.data;
+
+            if (!data || !data.email) {
+                errorResponse(res, 'Invalid Firebase or Google authentication token', 401);
+                return;
+            }
+
+            if (process.env.GOOGLE_CLIENT_ID && data.aud && data.aud !== process.env.GOOGLE_CLIENT_ID) {
+                console.warn(`Google token aud mismatch: expected ${process.env.GOOGLE_CLIENT_ID}, got ${data.aud}`);
+                errorResponse(res, 'Google client ID mismatch', 401);
+                return;
+            }
+
+            const isEmailVerified = data.email_verified === 'true' || data.email_verified === true;
+            if (!isEmailVerified) {
+                errorResponse(res, 'Google email address is not verified by Google', 400);
+                return;
+            }
+
+            payload = {
+                email: data.email.toLowerCase(),
+                name: data.name || data.given_name || data.email.split('@')[0],
+                sub: data.sub,
+                email_verified: isEmailVerified,
+                picture: data.picture,
+            };
+        }
+    } catch (error: any) {
+        console.error('Firebase/Google token verification error:', error?.response?.data || error?.message);
+        errorResponse(res, 'Failed to verify authentication credential', 401);
+        return;
+    }
+
+    const { email, name } = payload;
+
+    // Check if user already exists
+    const [existingUser] = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, email))
+        .limit(1);
+
+    if (existingUser) {
+        if (!existingUser.isActive) {
+            errorResponse(res, 'Account is deactivated', 401);
+            return;
+        }
+
+        // Update last login
+        await db.update(users).set({ lastLoginAt: new Date() }).where(eq(users.id, existingUser.id));
+
+        // Generate application JWT
+        const token = jwt.sign(
+            { userId: existingUser.id, email: existingUser.email, role: existingUser.role },
+            JWT_SECRET as jwt.Secret,
+            { expiresIn: JWT_EXPIRES_IN as any }
+        );
+
+        successResponse(res, {
+            token,
+            user: {
+                id: existingUser.id,
+                email: existingUser.email,
+                name: existingUser.name,
+                role: existingUser.role,
+                phoneNumber: existingUser.phoneNumber,
+            },
+        }, 'Google login successful');
+        return;
+    }
+
+    // New Google user provisioning (with concurrent duplicate-email safeguard)
+    const randomPassword = (await import('crypto')).randomBytes(24).toString('hex');
+    const hashedPassword = await bcrypt.hash(randomPassword, 12);
+    const unsubscribeToken = (await import('crypto')).randomBytes(32).toString('hex');
+
+    let userId: number;
+    let provisionedName = name || email.split('@')[0];
+    let provisionedRole = 'user';
+
+    try {
+        const [result] = await db.insert(users).values({
+            email,
+            password: hashedPassword,
+            name: provisionedName,
+            role: 'user',
+            isActive: true,
+            unsubscribeToken,
+        });
+
+        userId = (result as any).insertId;
+
+        // Provision default preferences
+        await db.insert(userPreferences).values({
+            userId,
+        });
+    } catch (insertErr: any) {
+        const errCode = insertErr?.code || insertErr?.cause?.code;
+        if (errCode !== 'ER_DUP_ENTRY') {
+            throw insertErr;
+        }
+        const [raceUser] = await db
+            .select()
+            .from(users)
+            .where(eq(users.email, email))
+            .limit(1);
+        if (!raceUser) {
+            throw insertErr;
+        }
+        userId = raceUser.id;
+        provisionedName = raceUser.name;
+        provisionedRole = raceUser.role;
+    }
+
+    const tokenJwt = jwt.sign(
+        { userId, email, role: provisionedRole },
+        JWT_SECRET as jwt.Secret,
+        { expiresIn: JWT_EXPIRES_IN as any }
+    );
+
+    successResponse(res, {
+        token: tokenJwt,
+        user: {
+            id: userId,
+            email,
+            name: provisionedName,
+            role: provisionedRole,
+        },
+    }, 'Google account created and logged in', 201);
+});
+
 export default {
     register,
     login,
+    googleAuth,
     getProfile,
     updateProfile,
     updatePreferences,

@@ -25,6 +25,9 @@ interface EnvConfig {
     REDIS_PORT?: string;
     OPENWEATHERMAP_API_KEY?: string;
     ML_SERVICE_URL?: string;
+
+    // Build-time reference scraping (optional; not used by the running app)
+    CONTEXT_DEV_API_KEY?: string;
 }
 
 const requiredVars = [
@@ -45,6 +48,9 @@ const optionalVars = [
     'OPENWEATHERMAP_API_KEY',
     'ML_SERVICE_URL',
     'JWT_EXPIRES_IN',
+    'NOMINATIM_CONTACT_EMAIL',
+    'OSRM_BASE_URL',
+    'CONTEXT_DEV_API_KEY',
 ];
 
 export function validateEnv(): void {

@@ -15,6 +15,8 @@ router.post('/register/verify-email-otp', authLimiter, emailOtpVerifyValidator, 
 router.post('/register/verify-sms-otp', authLimiter, smsOtpVerifyValidator, validate, authController.verifySmsOtp);
 router.post('/register/complete', authLimiter, registerValidator, validate, authController.completeRegistration);
 router.post('/login', authLimiter, loginValidator, validate, authController.login);
+router.post('/google', authLimiter, authController.googleAuth);
+router.post('/firebase', authLimiter, authController.googleAuth);
 router.post('/forgot-password', authLimiter, authController.forgotPassword);
 router.post('/reset-password', authLimiter, authController.resetPassword);
 

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import adminController from '../controllers/adminController.js';
+import { getProviderStatus } from '../routeguard/controllers/routeguardController.js';
 import { authenticate } from '../middleware/auth.js';
 import { requireAdmin, requireManager } from '../middleware/roleGuard.js';
 
@@ -16,6 +17,7 @@ router.post('/notifications', requireAdmin, adminController.sendNotification);
 
 router.get('/api-usage', requireAdmin, adminController.getApiUsage);
 router.get('/logs', requireAdmin, adminController.getActivityLogs);
+router.get('/providers', requireAdmin, getProviderStatus);
 router.post('/ml-retrain', requireAdmin, adminController.triggerMlRetrain);
 router.get('/ml-metrics', requireAdmin, adminController.getMlMetrics);
 

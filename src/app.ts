@@ -11,6 +11,7 @@ dotenv.config();
 import { validateEnv } from './config/envValidator.js';
 import { testConnection } from './config/database.js';
 import { initSocket } from './config/socket.js';
+import './config/firebase.js';
 import { redis } from './config/redis.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { apiLimiter } from './middleware/rateLimiter.js';
@@ -27,6 +28,17 @@ import analyticsRoutes from './routes/analytics.js';
 import groupRoutes from './routes/groups.js';
 import adminRoutes from './routes/admin.js';
 import activityRoutes from './routes/activities.js';
+import routeguardRoutes from './routeguard/routes/routeguardRoutes.js';
+import tripRoutes from './routeguard/routes/tripRoutes.js';
+import monitoringRoutes from './routeguard/routes/monitoringRoutes.js';
+import { tripController } from './routeguard/controllers/tripController.js';
+import { authenticate } from './middleware/auth.js';
+import { geocode } from './routeguard/controllers/routeguardController.js';
+import {
+    assertTestDatabase,
+    describeDatabaseIdentity,
+    requireTestDatabase,
+} from './config/databaseIdentity.js';
 import { unsubscribe } from './controllers/unsubscribeController.js';
 
 // Validate environment variables
@@ -39,9 +51,24 @@ const httpServer = createServer(app);
 initSocket(httpServer);
 
 // Middleware
-app.use(helmet());
+app.use(helmet({
+    crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+}));
+const allowedOrigins = new Set([
+    process.env.CLIENT_URL || 'http://localhost:5173',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:4173',
+    'http://127.0.0.1:4173',
+]);
 app.use(cors({
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    origin: (origin, callback) => {
+        if (!origin || allowedOrigins.has(origin)) {
+            callback(null, true);
+        } else {
+            callback(new Error(`CORS origin denied: ${origin}`));
+        }
+    },
     credentials: true,
 }));
 app.use(requestIdMiddleware); // Add request ID for tracing
@@ -104,6 +131,47 @@ app.use('/api/analytics', analyticsRoutes);
 app.use('/api/groups', groupRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/activities', activityRoutes);
+// Monitoring routes are mounted BEFORE tripRoutes: Express matches in order,
+// and tripRoutes declares a generic `/:id`, which would otherwise capture
+// requests destined for `/:id/monitoring`.
+app.use('/api/trips', monitoringRoutes);
+app.use('/api/trips', tripRoutes);
+app.delete('/api/me/data', authenticate, (req, res) => tripController.deleteUserData(req, res));
+app.use('/api/routeguard', routeguardRoutes);
+app.use('/api/routes', routeguardRoutes);
+app.get('/api/geocode', geocode);
+
+/**
+ * Audit preflight.
+ *
+ * Reports the database this server is actually attached to, so an audit script
+ * or browser run can verify it is talking to an isolated database BEFORE it
+ * writes anything. Read-only, no auth: it discloses a database name, which is
+ * already implied by any successful API response and is not a secret.
+ *
+ * See src/config/databaseIdentity.ts for why this exists — the Jest guard does
+ * not cover HTTP or browser workflows.
+ */
+app.get('/api/audit/identity', async (_req, res) => {
+    try {
+        const identity = await describeDatabaseIdentity();
+        res.json({ success: true, data: identity });
+    } catch (error) {
+        res.status(503).json({
+            success: false,
+            error: { code: 'IDENTITY_UNAVAILABLE', message: (error as Error).message },
+        });
+    }
+});
+
+/**
+ * The guard itself. Any audit workflow that writes must be able to reach a
+ * route that refuses when the server is not isolated; this one exists so the
+ * refusal is observable and testable.
+ */
+app.post('/api/audit/preflight', requireTestDatabase('audit preflight'), (_req, res) => {
+    res.json({ success: true, message: 'Database is isolated; writes are permitted.' });
+});
 
 // Error handling
 app.use(notFoundHandler);
@@ -117,6 +185,23 @@ async function startServer(): Promise<void> {
         // Test database connection
         await testConnection();
 
+        /**
+         * Audit-mode startup guard.
+         *
+         * When AUDIT_MODE is set the server exists to serve an audit or test
+         * workflow, so it must refuse to come up against anything but an
+         * isolated database. Fail-closed and fatal: a server that logs a
+         * warning and continues would still accept the writes this guard
+         * exists to prevent.
+         */
+        if (process.env.AUDIT_MODE) {
+            const identity = await assertTestDatabase('server startup (AUDIT_MODE)');
+            logger.info(
+                `Audit mode: database "${identity.database}" is isolated. ` +
+                    'Write-capable audit endpoints are enabled.',
+            );
+        }
+
         // Connect Redis
         await redis.connect().catch(() => {
             logger.warn('Redis not available, running without cache');
@@ -127,6 +212,32 @@ async function startServer(): Promise<void> {
             logger.info(`API: http://localhost:${PORT}/api`);
             logger.info(`WebSocket: ws://localhost:${PORT}`);
             logger.info(`Health: http://localhost:${PORT}/health`);
+
+            // Initialize the Bull notification queue. Without this the queue
+            // stays null and addNotification() silently falls back to
+            // synchronous inline processing, so the configured retry/backoff
+            // never applies. Non-fatal: falls back to synchronous delivery.
+            try {
+                const { notificationQueue } = await import('./services/notificationQueue.js');
+                await notificationQueue.initialize();
+            } catch (err) {
+                logger.warn('Notification queue failed to initialise, using synchronous delivery', {
+                    error: (err as Error).message,
+                });
+            }
+
+            // RouteGuard delivery worker (D-1 option A): a second Bull job
+            // type that drains committed queued delivery rows. Started after
+            // the legacy queue so both share one Redis connection pool.
+            try {
+                const { deliveryJob } = await import('./routeguard/jobs/deliveryJob.js');
+                await deliveryJob.initialize();
+                await deliveryJob.startSchedule();
+            } catch (err) {
+                logger.warn('RouteGuard delivery worker failed to start', {
+                    error: (err as Error).message,
+                });
+            }
 
             // Start background scheduler
             try {
@@ -142,7 +253,49 @@ async function startServer(): Promise<void> {
     }
 }
 
-startServer();
+/**
+ * Graceful shutdown. Previously absent, so scheduler intervals and the Bull
+ * queue connection were abandoned on exit: in-flight notification jobs could
+ * be lost and Redis connections left open.
+ */
+async function shutdown(signal: string): Promise<void> {
+    logger.info(`Received ${signal}, shutting down`);
+
+    try {
+        const { scheduler } = await import('./services/scheduler.js');
+        scheduler.stop();
+    } catch {
+        // scheduler may never have started
+    }
+
+    try {
+        const { notificationQueue } = await import('./services/notificationQueue.js');
+        await notificationQueue.close();
+    } catch {
+        // queue may never have initialised
+    }
+
+    try {
+        const { deliveryJob } = await import('./routeguard/jobs/deliveryJob.js');
+        await deliveryJob.stop();
+    } catch {
+        // delivery worker may never have started
+    }
+
+    httpServer.close(() => {
+        logger.info('HTTP server closed');
+        process.exit(0);
+    });
+
+    // Do not hang forever on a stuck connection.
+    setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+if (process.env.NODE_ENV !== 'test') {
+    startServer();
+    process.on('SIGTERM', () => void shutdown('SIGTERM'));
+    process.on('SIGINT', () => void shutdown('SIGINT'));
+}
 
 export default app;
 

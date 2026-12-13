@@ -12,9 +12,16 @@
     "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage",
     "db:generate": "tsx node_modules/drizzle-kit/bin.cjs generate",
     "db:push": "tsx node_modules/drizzle-kit/bin.cjs push",
-    "db:studio": "tsx node_modules/drizzle-kit/bin.cjs studio"
+    "db:studio": "tsx node_modules/drizzle-kit/bin.cjs studio",
+    "db:migrate:phase3": "tsx scripts/migration-phase3.ts",
+    "db:migrate:phase3:rollback": "tsx scripts/migration-phase3.ts --rollback",
+    "test:isolated": "node scripts/run-isolated-tests.mjs",
+    "db:build:base": "node scripts/build-base-schema.mjs",
+    "db:generate:base": "npm run db:build:base && npx drizzle-kit generate --config=drizzle.base.config.ts",
+    "db:migrate:base": "npx drizzle-kit migrate --config=drizzle.base.config.ts"
   },
   "dependencies": {
+    "@weatheriq/shared": "file:../shared",
     "axios": "^1.13.4",
     "bcryptjs": "^2.4.3",
     "bull": "^4.12.2",
