@@ -14,13 +14,13 @@ export const planRoute = async (req: Request, res: Response): Promise<void> => {
       requestedMode !== undefined &&
       requestedMode !== null &&
       typeof requestedMode === 'string' &&
-      !['car', 'driving'].includes(requestedMode.toLowerCase())
+      !['car', 'driving', 'bike'].includes(requestedMode.toLowerCase())
     ) {
       res.status(400).json({
         success: false,
         error: {
           code: 'UNSUPPORTED_TRAVEL_MODE',
-          message: `Travel mode '${requestedMode}' is not supported by the continuous driving router. Supported mode: car.`,
+          message: `Travel mode '${requestedMode}' is not supported by the continuous road corridor router. Supported modes: car, bike.`,
           timestamp: new Date().toISOString(),
         },
       });
