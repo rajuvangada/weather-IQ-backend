@@ -27,19 +27,20 @@ describe('Weather API', () => {
             .post('/api/locations')
             .set('Authorization', `Bearer ${authToken}`)
             .send({
+                locationName: 'London, UK',
                 city: 'London',
                 country: 'UK',
                 latitude: '51.5074',
                 longitude: '-0.1278',
             });
 
-        locationId = locationRes.body.data.location.id;
+        locationId = locationRes.body.data.id;
     });
 
-    describe('GET /api/weather/:locationId', () => {
+    describe('GET /api/weather/current/:locationId', () => {
         it('should return current weather data', async () => {
             const res = await request(app)
-                .get(`/api/weather/${locationId}`)
+                .get(`/api/weather/current/${locationId}`)
                 .set('Authorization', `Bearer ${authToken}`)
                 .expect(200);
 
@@ -50,7 +51,7 @@ describe('Weather API', () => {
 
         it('should reject invalid location ID', async () => {
             const res = await request(app)
-                .get('/api/weather/99999')
+                .get('/api/weather/current/99999')
                 .set('Authorization', `Bearer ${authToken}`)
                 .expect(404);
 
@@ -58,10 +59,10 @@ describe('Weather API', () => {
         });
     });
 
-    describe('GET /api/weather/:locationId/forecast', () => {
+    describe('GET /api/weather/forecast/*/:locationId', () => {
         it('should return hourly forecast', async () => {
             const res = await request(app)
-                .get(`/api/weather/${locationId}/forecast?type=hourly`)
+                .get(`/api/weather/forecast/hourly/${locationId}`)
                 .set('Authorization', `Bearer ${authToken}`)
                 .expect(200);
 
@@ -72,7 +73,7 @@ describe('Weather API', () => {
 
         it('should return daily forecast', async () => {
             const res = await request(app)
-                .get(`/api/weather/${locationId}/forecast?type=daily`)
+                .get(`/api/weather/forecast/daily/${locationId}`)
                 .set('Authorization', `Bearer ${authToken}`)
                 .expect(200);
 

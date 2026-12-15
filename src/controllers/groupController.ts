@@ -94,15 +94,23 @@ export const getGroup = asyncHandler(async (req: AuthRequest, res: Response): Pr
 // Create group
 export const createGroup = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const { groupName, description } = req.body;
+    const { groupName, description } = req.body || {};
+
+    if (typeof groupName !== 'string' || groupName.trim().length === 0 || groupName.trim().length > 100) {
+        errorResponse(res, 'Group name is required and must be between 1 and 100 characters', 400);
+        return;
+    }
+
+    const trimmedName = groupName.trim();
+    const safeDescription = description !== undefined && description !== null ? String(description) : null;
 
     const [result] = await db.insert(groups).values({
         ownerId: user.id,
-        groupName,
-        description,
+        groupName: trimmedName,
+        description: safeDescription,
     });
 
-    const groupId = (result as any).insertId;
+    const groupId = Number((result as any).insertId);
 
     // Add creator as owner
     await db.insert(groupMembers).values({
@@ -112,15 +120,15 @@ export const createGroup = asyncHandler(async (req: AuthRequest, res: Response):
     });
 
     successResponse(res, {
-        group: { id: groupId, groupName, description, ownerId: user.id }
+        group: { id: groupId, groupName: trimmedName, description: safeDescription, ownerId: user.id }
     }, 'Group created', 201);
 });
 
-// Update group
+// Update group (explicit allowlist)
 export const updateGroup = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const groupId = parseInt(req.params.id);
-    const updates = req.body;
+    const groupId = parseInt(req.params.id, 10);
+    const body = req.body || {};
     const isSystemAdmin = user.role === 'admin';
 
     const [group] = await db
@@ -134,9 +142,26 @@ export const updateGroup = asyncHandler(async (req: AuthRequest, res: Response):
         return;
     }
 
-    await db.update(groups).set(updates).where(eq(groups.id, groupId));
+    const allowedUpdates: Partial<typeof groups.$inferInsert> = {};
+    if (body.groupName !== undefined) {
+        if (typeof body.groupName !== 'string' || body.groupName.trim().length === 0 || body.groupName.trim().length > 100) {
+            errorResponse(res, 'Group name must be between 1 and 100 characters', 400);
+            return;
+        }
+        allowedUpdates.groupName = body.groupName.trim();
+    }
+    if (body.description !== undefined) {
+        allowedUpdates.description = body.description === null ? null : String(body.description);
+    }
 
-    successResponse(res, updates, 'Group updated');
+    if (Object.keys(allowedUpdates).length === 0) {
+        errorResponse(res, 'No valid group fields provided', 400);
+        return;
+    }
+
+    await db.update(groups).set(allowedUpdates).where(eq(groups.id, groupId));
+
+    successResponse(res, allowedUpdates, 'Group updated');
 });
 
 // Delete group
@@ -165,7 +190,8 @@ export const deleteGroup = asyncHandler(async (req: AuthRequest, res: Response):
 export const addMember = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
     const groupId = parseInt(req.params.id);
-    const { userId: providedUserId, email, role = 'member' } = req.body;
+    const { userId: providedUserId, email, role = 'member' } = req.body || {};
+    const safeRole: 'admin' | 'member' = role === 'admin' ? 'admin' : 'member';
     let targetUserId = providedUserId;
 
     if (!targetUserId && email) {
@@ -220,7 +246,7 @@ export const addMember = asyncHandler(async (req: AuthRequest, res: Response): P
     await db.insert(groupMembers).values({
         groupId,
         userId: targetUserId,
-        role,
+        role: safeRole,
     });
 
     successResponse(res, null, 'Member added', 201);

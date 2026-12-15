@@ -53,11 +53,34 @@ const optionalVars = [
     'CONTEXT_DEV_API_KEY',
 ];
 
+const KNOWN_WEAK_JWT_SECRETS = new Set([
+    'your-secret-key',
+    'secret',
+    'changeme',
+    'default-secret',
+]);
+
+/**
+ * Resolve and validate the JWT signing secret at runtime.
+ * Never falls back to a hardcoded default secret.
+ */
+export function getJwtSecret(): string {
+    const raw = process.env.JWT_SECRET?.trim() || '';
+    if (!raw || KNOWN_WEAK_JWT_SECRETS.has(raw)) {
+        throw new Error('JWT_SECRET is missing or set to an insecure placeholder value.');
+    }
+    if (process.env.NODE_ENV === 'production' && raw.length < 32) {
+        throw new Error('JWT_SECRET must be at least 32 characters in production.');
+    }
+    return raw;
+}
+
 export function validateEnv(): void {
     const missing: string[] = [];
 
     for (const varName of requiredVars) {
-        if (process.env[varName] === undefined) {
+        const val = process.env[varName];
+        if (val === undefined || val.trim() === '') {
             missing.push(varName);
         }
     }
@@ -66,6 +89,13 @@ export function validateEnv(): void {
         console.error('❌ Missing required environment variables:');
         missing.forEach(v => console.error(`   - ${v}`));
         console.error('\nPlease check your .env file or environment configuration.');
+        process.exit(1);
+    }
+
+    try {
+        getJwtSecret();
+    } catch (err: any) {
+        console.error(`❌ Invalid JWT_SECRET configuration: ${err.message}`);
         process.exit(1);
     }
 

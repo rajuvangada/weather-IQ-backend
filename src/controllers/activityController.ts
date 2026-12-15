@@ -78,11 +78,11 @@ export const getActivity = asyncHandler(async (req: AuthRequest, res: Response):
     successResponse(res, { activity });
 });
 
-// Update activity
+// Update activity (explicit allowlist + location ownership check)
 export const updateActivity = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const userId = req.user!.id;
-    const activityId = parseInt(req.params.id);
-    const updates = req.body;
+    const activityId = parseInt(req.params.id, 10);
+    const body = req.body || {};
 
     const [existing] = await db
         .select()
@@ -95,9 +95,66 @@ export const updateActivity = asyncHandler(async (req: AuthRequest, res: Respons
         return;
     }
 
-    await db.update(activities).set(updates).where(eq(activities.id, activityId));
+    const allowedUpdates: Partial<typeof activities.$inferInsert> = {};
+    if (typeof body.activityName === 'string' && body.activityName.trim().length > 0 && body.activityName.trim().length <= 100) {
+        allowedUpdates.activityName = body.activityName.trim();
+    }
+    if (body.activityType !== undefined) {
+        allowedUpdates.activityType = body.activityType === null ? null : String(body.activityType).slice(0, 100);
+    }
+    if (body.description !== undefined) {
+        allowedUpdates.description = body.description === null ? null : String(body.description);
+    }
+    if (body.locationId !== undefined) {
+        if (body.locationId === null || body.locationId === '') {
+            allowedUpdates.locationId = null;
+        } else {
+            const locId = Number(body.locationId);
+            if (!Number.isInteger(locId) || locId <= 0) {
+                errorResponse(res, 'Invalid location ID', 400);
+                return;
+            }
+            const [ownedLoc] = await db
+                .select({ id: locations.id })
+                .from(locations)
+                .where(and(
+                    eq(locations.id, locId),
+                    eq(locations.userId, userId),
+                    eq(locations.isDeleted, false)
+                ))
+                .limit(1);
+            if (!ownedLoc) {
+                errorResponse(res, 'Location not found', 404);
+                return;
+            }
+            allowedUpdates.locationId = locId;
+        }
+    }
+    if (body.scheduledDate !== undefined) {
+        allowedUpdates.scheduledDate = body.scheduledDate ? new Date(body.scheduledDate) : null;
+    }
+    if (body.scheduledTime !== undefined) {
+        allowedUpdates.scheduledTime = body.scheduledTime === null ? null : String(body.scheduledTime).slice(0, 10);
+    }
+    if (body.weatherRequirements !== undefined) {
+        allowedUpdates.weatherRequirements = body.weatherRequirements === null ? null : String(body.weatherRequirements);
+    }
+    if (typeof body.status === 'string' && ['planned', 'confirmed', 'cancelled', 'completed', 'scheduled', 'rescheduled'].includes(body.status)) {
+        allowedUpdates.status = body.status as typeof activities.$inferInsert.status;
+    }
+    if (body.minTemp !== undefined) allowedUpdates.minTemp = body.minTemp === null ? null : Number(body.minTemp);
+    if (body.maxTemp !== undefined) allowedUpdates.maxTemp = body.maxTemp === null ? null : Number(body.maxTemp);
+    if (body.maxWindSpeed !== undefined) allowedUpdates.maxWindSpeed = body.maxWindSpeed === null ? null : Number(body.maxWindSpeed);
+    if (body.maxPrecipProb !== undefined) allowedUpdates.maxPrecipProb = body.maxPrecipProb === null ? null : Number(body.maxPrecipProb);
 
-    successResponse(res, { activity: { ...existing, ...updates } }, 'Activity updated');
+    if (Object.keys(allowedUpdates).length === 0) {
+        errorResponse(res, 'No valid activity fields provided', 400);
+        return;
+    }
+
+    await db.update(activities).set(allowedUpdates).where(and(eq(activities.id, activityId), eq(activities.userId, userId)));
+
+    successResponse(res, { activity: { ...existing, ...allowedUpdates } }, 'Activity updated');
 });
 
 // Delete activity

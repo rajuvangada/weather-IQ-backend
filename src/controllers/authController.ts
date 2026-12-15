@@ -1,31 +1,63 @@
 import { Response } from 'express';
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import axios from 'axios';
 import admin from '../config/firebase.js';
-import { eq } from 'drizzle-orm';
+import { eq, and, ne } from 'drizzle-orm';
 import { db } from '../config/database.js';
 import { users, userPreferences } from '../models/index.js';
 import { AuthRequest } from '../types/index.js';
 import { successResponse, errorResponse } from '../utils/helpers.js';
 import { asyncHandler } from '../middleware/errorHandler.js';
+import { getJwtSecret } from '../config/envValidator.js';
 import emailService from '../services/emailService.js';
 import smsService from '../services/smsService.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
+const MAX_OTP_ATTEMPTS = 5;
+
+function generateSecureOtp(): string {
+    return crypto.randomInt(100000, 1000000).toString();
+}
+
+function isSafeWebhookUrl(rawUrl: string): boolean {
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== 'https:') return false;
+        const host = parsed.hostname.toLowerCase();
+        if (
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host === '0.0.0.0' ||
+            host === '::1' ||
+            host.endsWith('.local') ||
+            /^10\./.test(host) ||
+            /^127\./.test(host) ||
+            /^169\.254\./.test(host) ||
+            /^192\.168\./.test(host) ||
+            /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+        ) {
+            return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
 
 // In-memory OTP stores
 interface OtpEntry {
     otp: string;
     expiresAt: Date;
     verified: boolean;
+    attempts: number;
 }
 const emailOtpStore = new Map<string, OtpEntry>(); // keyed by email
 const smsOtpStore = new Map<string, OtpEntry>();   // keyed by phone number
 
 // Cleanup expired entries every 10 minutes
-setInterval(() => {
+const otpCleanupTimer = setInterval(() => {
     const now = new Date();
     for (const [key, val] of emailOtpStore.entries()) {
         if (val.expiresAt < now) emailOtpStore.delete(key);
@@ -34,6 +66,7 @@ setInterval(() => {
         if (val.expiresAt < now) smsOtpStore.delete(key);
     }
 }, 10 * 60 * 1000);
+otpCleanupTimer.unref?.();
 
 // Register new user (Legacy/Standard - disabled in production)
 export const register = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -80,7 +113,7 @@ export const register = asyncHandler(async (req: AuthRequest, res: Response): Pr
     // Generate token
     const token = jwt.sign(
         { userId, email, role: 'user' },
-        JWT_SECRET as jwt.Secret,
+        getJwtSecret() as jwt.Secret,
         { expiresIn: JWT_EXPIRES_IN as any }
     );
 
@@ -125,7 +158,7 @@ export const login = asyncHandler(async (req: AuthRequest, res: Response): Promi
         // Generate token
         const token = jwt.sign(
             { userId: user.id, email: user.email, role: user.role },
-            JWT_SECRET as jwt.Secret,
+            getJwtSecret() as jwt.Secret,
             { expiresIn: JWT_EXPIRES_IN as any }
         );
 
@@ -169,12 +202,39 @@ export const getProfile = asyncHandler(async (req: AuthRequest, res: Response): 
 // Update profile
 export const updateProfile = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const { name, email } = req.body;
+    const { name, email, phoneNumber } = req.body;
 
-    const updates: Record<string, string> = {};
-    if (name) updates.name = name;
-    if (email) updates.email = email;
-    if (req.body.phoneNumber !== undefined) updates.phoneNumber = req.body.phoneNumber;
+    const updates: Record<string, string | null> = {};
+    if (typeof name === 'string' && name.trim().length >= 2 && name.trim().length <= 100) {
+        updates.name = name.trim();
+    }
+    if (typeof email === 'string' && email.trim()) {
+        const normalizedEmail = email.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+            errorResponse(res, 'Please provide a valid email address', 400);
+            return;
+        }
+        const [conflict] = await db
+            .select({ id: users.id })
+            .from(users)
+            .where(and(eq(users.email, normalizedEmail), ne(users.id, user.id)))
+            .limit(1);
+        if (conflict) {
+            errorResponse(res, 'Email already in use', 409);
+            return;
+        }
+        updates.email = normalizedEmail;
+    }
+    if (phoneNumber !== undefined) {
+        if (phoneNumber === null || phoneNumber === '') {
+            updates.phoneNumber = null;
+        } else if (typeof phoneNumber === 'string' && /^\+?\d{10,15}$/.test(phoneNumber.trim())) {
+            updates.phoneNumber = phoneNumber.trim();
+        } else {
+            errorResponse(res, 'Invalid phone number format', 400);
+            return;
+        }
+    }
 
     if (Object.keys(updates).length > 0) {
         await db.update(users).set(updates).where(eq(users.id, user.id));
@@ -183,14 +243,54 @@ export const updateProfile = asyncHandler(async (req: AuthRequest, res: Response
     successResponse(res, updates, 'Profile updated');
 });
 
-// Update preferences
+// Update preferences (explicitly whitelisted fields; prevents mass assignment / SSRF)
 export const updatePreferences = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const preferences = req.body;
+    const body = req.body || {};
 
-    await db.update(userPreferences).set(preferences).where(eq(userPreferences.userId, user.id));
+    const allowedUpdates: Partial<typeof userPreferences.$inferInsert> = {};
+    if (typeof body.emailNotifications === 'boolean') allowedUpdates.emailNotifications = body.emailNotifications;
+    if (typeof body.pushNotifications === 'boolean') allowedUpdates.pushNotifications = body.pushNotifications;
+    if (typeof body.smsNotifications === 'boolean') allowedUpdates.smsNotifications = body.smsNotifications;
+    if (typeof body.quietHoursEnabled === 'boolean') allowedUpdates.quietHoursEnabled = body.quietHoursEnabled;
+    if (typeof body.quietHoursStart === 'string' && /^\d{2}:\d{2}$/.test(body.quietHoursStart)) {
+        allowedUpdates.quietHoursStart = body.quietHoursStart;
+    }
+    if (typeof body.quietHoursEnd === 'string' && /^\d{2}:\d{2}$/.test(body.quietHoursEnd)) {
+        allowedUpdates.quietHoursEnd = body.quietHoursEnd;
+    }
+    if (body.temperatureUnit === 'celsius' || body.temperatureUnit === 'fahrenheit') {
+        allowedUpdates.temperatureUnit = body.temperatureUnit;
+    }
+    if (typeof body.soundEnabled === 'boolean') allowedUpdates.soundEnabled = body.soundEnabled;
+    if (typeof body.notificationChannels === 'string' && body.notificationChannels.length <= 500) {
+        allowedUpdates.notificationChannels = body.notificationChannels;
+    }
+    if (typeof body.alertSound === 'string' && body.alertSound.length <= 50) {
+        allowedUpdates.alertSound = body.alertSound;
+    }
+    if (typeof body.language === 'string' && body.language.length <= 10) {
+        allowedUpdates.language = body.language;
+    }
+    if (body.webhookUrl !== undefined) {
+        if (body.webhookUrl === null || body.webhookUrl === '') {
+            allowedUpdates.webhookUrl = null;
+        } else if (typeof body.webhookUrl === 'string' && isSafeWebhookUrl(body.webhookUrl)) {
+            allowedUpdates.webhookUrl = body.webhookUrl;
+        } else {
+            errorResponse(res, 'Webhook URL must be a public HTTPS endpoint', 400);
+            return;
+        }
+    }
 
-    successResponse(res, preferences, 'Preferences updated');
+    if (Object.keys(allowedUpdates).length === 0) {
+        errorResponse(res, 'No valid preference fields provided', 400);
+        return;
+    }
+
+    await db.update(userPreferences).set(allowedUpdates).where(eq(userPreferences.userId, user.id));
+
+    successResponse(res, allowedUpdates, 'Preferences updated');
 });
 
 // Change password
@@ -239,17 +339,14 @@ export const sendEmailOtp = asyncHandler(async (req: AuthRequest, res: Response)
         return;
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const otp = generateSecureOtp();
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
 
-    emailOtpStore.set(email, { otp, expiresAt, verified: false });
+    emailOtpStore.set(email, { otp, expiresAt, verified: false, attempts: 0 });
 
     // Send via email
     const name = req.body.name || 'User';
     const result = await emailService.sendOtpEmail(email, otp, name);
-
-    // Always log for development
-    console.log(`📧 Email OTP for ${email}: ${otp}`);
 
     successResponse(res, { email, sent: result.success }, 'OTP sent to your email', 200);
 });
@@ -272,6 +369,12 @@ export const verifyEmailOtp = asyncHandler(async (req: AuthRequest, res: Respons
     }
 
     if (entry.otp !== otp) {
+        entry.attempts += 1;
+        if (entry.attempts >= MAX_OTP_ATTEMPTS) {
+            emailOtpStore.delete(email);
+            errorResponse(res, 'Too many failed OTP attempts. Please request a new one.', 429);
+            return;
+        }
         errorResponse(res, 'Invalid OTP.', 400);
         return;
     }
@@ -289,12 +392,12 @@ export const sendSmsOtp = asyncHandler(async (req: AuthRequest, res: Response): 
         return;
     }
 
-    // Generate 6-digit OTP
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    // Generate cryptographically secure 6-digit OTP
+    const otp = generateSecureOtp();
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
 
     // Store OTP
-    smsOtpStore.set(phoneNumber, { otp, expiresAt, verified: false });
+    smsOtpStore.set(phoneNumber, { otp, expiresAt, verified: false, attempts: 0 });
 
     // Send via TextBee
     // Using a friendly format with name to look personal but professional
@@ -303,9 +406,6 @@ export const sendSmsOtp = asyncHandler(async (req: AuthRequest, res: Response): 
         : `Hello, here is the code for your registration for Weather Alerting Agent: ${otp}`;
 
     const result = await smsService.sendSMS(phoneNumber, message);
-
-    // Always log for development
-    console.log(`📱 SMS OTP for ${phoneNumber}: ${otp}`);
 
     successResponse(res, { phoneNumber, sent: result.success }, 'OTP sent to your phone', 200);
 });
@@ -333,6 +433,12 @@ export const verifySmsOtp = asyncHandler(async (req: AuthRequest, res: Response)
     }
 
     if (entry.otp !== otp) {
+        entry.attempts += 1;
+        if (entry.attempts >= MAX_OTP_ATTEMPTS) {
+            smsOtpStore.delete(phoneNumber);
+            errorResponse(res, 'Too many failed OTP attempts. Please request a new one.', 429);
+            return;
+        }
         errorResponse(res, 'Invalid OTP.', 400);
         return;
     }
@@ -343,10 +449,10 @@ export const verifySmsOtp = asyncHandler(async (req: AuthRequest, res: Response)
 
 // Complete Registration — requires Email OTP verified AND SMS OTP verified
 export const completeRegistration = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
-    const { name, email, password, phoneNumber, role = 'user' } = req.body;
+    const { name, email, password, phoneNumber } = req.body;
 
-    // Only allow 'user' or 'manager' roles (prevent self-admin promotion)
-    const finalRole = ['user', 'manager'].includes(role) ? role : 'user';
+    // Public registration always assigns standard 'user' role (prevents self-privilege escalation)
+    const finalRole = 'user' as const;
 
     // 1. Check Email OTP verified
     const emailEntry = emailOtpStore.get(email);
@@ -394,7 +500,7 @@ export const completeRegistration = asyncHandler(async (req: AuthRequest, res: R
 
     const token = jwt.sign(
         { userId, email, role: finalRole },
-        JWT_SECRET as jwt.Secret,
+        getJwtSecret() as jwt.Secret,
         { expiresIn: JWT_EXPIRES_IN as any }
     );
 
@@ -587,7 +693,7 @@ export const googleAuth = asyncHandler(async (req: AuthRequest, res: Response): 
         // Generate application JWT
         const token = jwt.sign(
             { userId: existingUser.id, email: existingUser.email, role: existingUser.role },
-            JWT_SECRET as jwt.Secret,
+            getJwtSecret() as jwt.Secret,
             { expiresIn: JWT_EXPIRES_IN as any }
         );
 
@@ -649,7 +755,7 @@ export const googleAuth = asyncHandler(async (req: AuthRequest, res: Response): 
 
     const tokenJwt = jwt.sign(
         { userId, email, role: provisionedRole },
-        JWT_SECRET as jwt.Secret,
+        getJwtSecret() as jwt.Secret,
         { expiresIn: JWT_EXPIRES_IN as any }
     );
 

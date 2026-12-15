@@ -26,13 +26,14 @@ describe('Analytics API', () => {
             .post('/api/locations')
             .set('Authorization', `Bearer ${authToken}`)
             .send({
+                locationName: 'Paris, FR',
                 city: 'Paris',
                 country: 'FR',
                 latitude: '48.8566',
                 longitude: '2.3522',
             });
 
-        locationId = locationRes.body.data.location.id;
+        locationId = locationRes.body.data.id;
     });
 
     describe('GET /api/analytics/dashboard', () => {
@@ -109,7 +110,8 @@ describe('Analytics API', () => {
                 })
                 .expect(200);
 
-            expect(res.body.success).toBe(true);
+            expect(res.headers['content-type']).toContain('text/csv');
+            expect(res.text).toContain('Date,Temperature,Humidity,Wind Speed');
         });
     });
 });

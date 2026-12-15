@@ -4,6 +4,7 @@ import { eq } from 'drizzle-orm';
 import { db } from '../config/database.js';
 import { users } from '../models/index.js';
 import { AuthRequest } from '../types/index.js';
+import { getJwtSecret } from '../config/envValidator.js';
 
 interface JwtPayload {
     userId: number;
@@ -28,7 +29,7 @@ export const authenticate = async (
         }
 
         const token = authHeader.split(' ')[1];
-        const jwtSecret = process.env.JWT_SECRET || 'your-secret-key';
+        const jwtSecret = getJwtSecret();
 
         const decoded = jwt.verify(token, jwtSecret) as JwtPayload;
 
@@ -89,7 +90,7 @@ export const optionalAuth = async (
 
         if (authHeader && authHeader.startsWith('Bearer ')) {
             const token = authHeader.split(' ')[1];
-            const jwtSecret = process.env.JWT_SECRET || 'your-secret-key';
+            const jwtSecret = getJwtSecret();
 
             const decoded = jwt.verify(token, jwtSecret) as JwtPayload;
 

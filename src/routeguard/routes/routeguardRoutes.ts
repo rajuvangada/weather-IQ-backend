@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { planRoute, geocode, saveTrip, getTrip, getPresets, getProviderStatus } from '../controllers/routeguardController.js';
 import { authenticate } from '../../middleware/auth.js';
+import { requireAdmin } from '../../middleware/roleGuard.js';
 
 const router = Router();
 
@@ -8,8 +9,8 @@ const router = Router();
 router.post('/plan', planRoute);
 router.get('/geocode', geocode);
 router.get('/presets', getPresets);
-router.get('/admin/providers', getProviderStatus);
-router.get('/providers', getProviderStatus);
+router.get('/admin/providers', authenticate, requireAdmin, getProviderStatus);
+router.get('/providers', authenticate, requireAdmin, getProviderStatus);
 
 // Saved trips management (requires authentication)
 router.post('/trips', authenticate, saveTrip);

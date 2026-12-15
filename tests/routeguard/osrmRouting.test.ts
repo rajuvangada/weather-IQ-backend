@@ -50,7 +50,7 @@ describe('OSRM Routing Service Tests', () => {
 
     getSpy.mockResolvedValueOnce(mockOSRMResponse);
 
-    const routes = await service.getDrivingRoutes(validOrigin, validDest);
+    const routes = await service.getDrivingRoutes(validOrigin, validDest, false);
     expect(routes).toHaveLength(1);
     expect(routes[0].distanceMeters).toBe(346200);
     expect(routes[0].durationSeconds).toBe(22500);

@@ -28,6 +28,7 @@ describe('Locations API', () => {
                 .post('/api/locations')
                 .set('Authorization', `Bearer ${authToken}`)
                 .send({
+                    locationName: 'New York, US',
                     city: 'New York',
                     country: 'US',
                     latitude: '40.7128',
@@ -37,9 +38,9 @@ describe('Locations API', () => {
                 .expect(201);
 
             expect(res.body.success).toBe(true);
-            expect(res.body.data.location).toBeDefined();
-            expect(res.body.data.location.city).toBe('New York');
-            locationId = res.body.data.location.id;
+            expect(res.body.data).toBeDefined();
+            expect(res.body.data.city).toBe('New York');
+            locationId = res.body.data.id;
         });
 
         it('should reject missing required fields', async () => {
@@ -61,8 +62,8 @@ describe('Locations API', () => {
                 .expect(200);
 
             expect(res.body.success).toBe(true);
-            expect(Array.isArray(res.body.data.locations)).toBe(true);
-            expect(res.body.data.locations.length).toBeGreaterThan(0);
+            expect(Array.isArray(res.body.data)).toBe(true);
+            expect(res.body.data.length).toBeGreaterThan(0);
         });
 
         it('should reject unauthenticated request', async () => {
@@ -80,7 +81,7 @@ describe('Locations API', () => {
                 .expect(200);
 
             expect(res.body.success).toBe(true);
-            expect(res.body.data.location.id).toBe(locationId);
+            expect(res.body.data.id).toBe(locationId);
         });
 
         it('should return 404 for non-existent location', async () => {

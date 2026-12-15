@@ -67,14 +67,27 @@ export const addLocation = asyncHandler(async (req: AuthRequest, res: Response):
         isPrimary: isPrimary || false,
     });
 
-    successResponse(res, { id: (result as any).insertId, ...req.body }, 'Location added', 201);
+    const createdId = Number((result as any).insertId);
+    successResponse(res, {
+        id: createdId,
+        userId: user.id,
+        locationName,
+        nickname,
+        city,
+        state,
+        country,
+        latitude: latitude.toString(),
+        longitude: longitude.toString(),
+        timezone,
+        isPrimary: Boolean(isPrimary),
+    }, 'Location added', 201);
 });
 
-// Update location
+// Update location (explicit allowlist + ownership check before primary toggle)
 export const updateLocation = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const locationId = parseInt(req.params.id);
-    const updates = req.body;
+    const locationId = parseInt(req.params.id, 10);
+    const body = req.body || {};
 
     const [location] = await db
         .select()
@@ -91,9 +104,68 @@ export const updateLocation = asyncHandler(async (req: AuthRequest, res: Respons
         return;
     }
 
-    await db.update(locations).set(updates).where(eq(locations.id, locationId));
+    const allowedUpdates: Partial<typeof locations.$inferInsert> = {};
+    if (typeof body.locationName === 'string' && body.locationName.trim().length > 0 && body.locationName.trim().length <= 255) {
+        allowedUpdates.locationName = body.locationName.trim();
+    }
+    if (body.nickname !== undefined) {
+        allowedUpdates.nickname = body.nickname === null ? null : String(body.nickname).slice(0, 100);
+    }
+    if (typeof body.city === 'string' && body.city.trim().length > 0 && body.city.trim().length <= 100) {
+        allowedUpdates.city = body.city.trim();
+    }
+    if (body.state !== undefined) {
+        allowedUpdates.state = body.state === null ? null : String(body.state).slice(0, 100);
+    }
+    if (typeof body.country === 'string' && body.country.trim().length > 0 && body.country.trim().length <= 100) {
+        allowedUpdates.country = body.country.trim();
+    }
+    if (body.zipCode !== undefined) {
+        allowedUpdates.zipCode = body.zipCode === null ? null : String(body.zipCode).slice(0, 20);
+    }
+    if (body.latitude !== undefined) {
+        const lat = Number(body.latitude);
+        if (isNaN(lat) || lat < -90 || lat > 90) {
+            errorResponse(res, 'Valid latitude (-90 to 90) is required', 400);
+            return;
+        }
+        allowedUpdates.latitude = lat.toString();
+    }
+    if (body.longitude !== undefined) {
+        const lon = Number(body.longitude);
+        if (isNaN(lon) || lon < -180 || lon > 180) {
+            errorResponse(res, 'Valid longitude (-180 to 180) is required', 400);
+            return;
+        }
+        allowedUpdates.longitude = lon.toString();
+    }
+    if (body.timezone !== undefined) {
+        allowedUpdates.timezone = body.timezone === null ? null : String(body.timezone).slice(0, 50);
+    }
+    if (typeof body.isActive === 'boolean') {
+        allowedUpdates.isActive = body.isActive;
+    }
+    if (typeof body.isPrimary === 'boolean') {
+        allowedUpdates.isPrimary = body.isPrimary;
+    }
 
-    successResponse(res, updates, 'Location updated');
+    if (Object.keys(allowedUpdates).length === 0) {
+        errorResponse(res, 'No valid location fields provided', 400);
+        return;
+    }
+
+    await db.transaction(async (tx) => {
+        if (allowedUpdates.isPrimary === true) {
+            await tx.update(locations)
+                .set({ isPrimary: false })
+                .where(eq(locations.userId, user.id));
+        }
+        await tx.update(locations)
+            .set(allowedUpdates)
+            .where(and(eq(locations.id, locationId), eq(locations.userId, user.id)));
+    });
+
+    successResponse(res, allowedUpdates, 'Location updated');
 });
 
 // Delete location (soft delete)
@@ -121,20 +193,35 @@ export const deleteLocation = asyncHandler(async (req: AuthRequest, res: Respons
     successResponse(res, null, 'Location deleted');
 });
 
-// Set primary location
+// Set primary location (verifies ownership/existence before unsetting existing primary)
 export const setPrimaryLocation = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const locationId = parseInt(req.params.id);
+    const locationId = parseInt(req.params.id, 10);
 
-    // Unset all primaries for user
-    await db.update(locations)
-        .set({ isPrimary: false })
-        .where(eq(locations.userId, user.id));
+    const [location] = await db
+        .select({ id: locations.id })
+        .from(locations)
+        .where(and(
+            eq(locations.id, locationId),
+            eq(locations.userId, user.id),
+            eq(locations.isDeleted, false)
+        ))
+        .limit(1);
 
-    // Set this one as primary
-    await db.update(locations)
-        .set({ isPrimary: true })
-        .where(and(eq(locations.id, locationId), eq(locations.userId, user.id)));
+    if (!location) {
+        errorResponse(res, 'Location not found', 404);
+        return;
+    }
+
+    await db.transaction(async (tx) => {
+        await tx.update(locations)
+            .set({ isPrimary: false })
+            .where(eq(locations.userId, user.id));
+
+        await tx.update(locations)
+            .set({ isPrimary: true })
+            .where(and(eq(locations.id, locationId), eq(locations.userId, user.id)));
+    });
 
     successResponse(res, null, 'Primary location updated');
 });

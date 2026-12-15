@@ -89,6 +89,16 @@ export const cache = {
         }
     },
 
+    async setIfNotExists(key: string, value: string, ttlSeconds: number = 30): Promise<boolean> {
+        try {
+            const res = await redis.set(key, value, 'EX', ttlSeconds, 'NX');
+            return res === 'OK';
+        } catch (error) {
+            console.error('Cache setIfNotExists error:', error);
+            return true; // Allow DB uniqueness constraint to remain authoritative if Redis is unavailable
+        }
+    },
+
     async flush(): Promise<void> {
         try {
             await redis.flushdb();

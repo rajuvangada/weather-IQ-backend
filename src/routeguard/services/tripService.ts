@@ -55,9 +55,12 @@ export class TripService {
     req: CreateTripRequest,
     idempotencyKey?: string
   ): Promise<{ tripId: number; trip: RouteguardTrip }> {
-    // 1. Check idempotency if key provided
-    const idemKey = idempotencyKey ? `idem:${userId}:${idempotencyKey}` : null;
-    if (idemKey) {
+    const normalizedIdemKey = idempotencyKey?.trim() ? idempotencyKey.trim().slice(0, 128) : undefined;
+    const idemKey = normalizedIdemKey ? `idem:${userId}:${normalizedIdemKey}` : null;
+    const lockKey = normalizedIdemKey ? `lock:idem:${userId}:${normalizedIdemKey}` : null;
+
+    // 1. Check idempotency if key provided (Redis first, then authoritative DB unique index)
+    if (idemKey && normalizedIdemKey) {
       const existingTripId = await cache.get<string | number>(idemKey);
       if (existingTripId) {
         const idNum = typeof existingTripId === 'number' ? existingTripId : parseInt(String(existingTripId), 10);
@@ -67,6 +70,21 @@ export class TripService {
         } catch {
           await cache.del(idemKey);
         }
+      }
+
+      const [existingDbTrip] = await db
+        .select()
+        .from(routeguardTrips)
+        .where(
+          and(
+            eq(routeguardTrips.userId, userId),
+            eq(routeguardTrips.idempotencyKey, normalizedIdemKey)
+          )
+        )
+        .limit(1);
+      if (existingDbTrip) {
+        await cache.set(idemKey, existingDbTrip.id.toString(), 86400);
+        return { tripId: existingDbTrip.id, trip: existingDbTrip };
       }
     }
 
@@ -105,89 +123,124 @@ export class TripService {
       );
     }
 
-    const originName = snapshot.origin?.name || 'Origin';
-    const destinationName = snapshot.destination?.name || 'Destination';
-    const originCoords = selectedRoute.geometry?.[0] || [snapshot.origin?.lat ?? 0, snapshot.origin?.lon ?? 0];
-    const destCoords = selectedRoute.geometry?.[selectedRoute.geometry.length - 1] || [snapshot.destination?.lat ?? 0, snapshot.destination?.lon ?? 0];
+    // Read canonical snapshot.query.* (produced by routeguardService) with fallback for legacy/test fixtures
+    const queryOrigin = snapshot.query?.origin || snapshot.origin;
+    const queryDest = snapshot.query?.destination || snapshot.destination;
+    const queryDepTime = snapshot.query?.departureTime || snapshot.departureTime;
+
+    const originName = queryOrigin?.name || 'Origin';
+    const destinationName = queryDest?.name || 'Destination';
+    const originCoords = selectedRoute.geometry?.[0] || [queryOrigin?.lat ?? 0, queryOrigin?.lon ?? 0];
+    const destCoords = selectedRoute.geometry?.[selectedRoute.geometry.length - 1] || [queryDest?.lat ?? 0, queryDest?.lon ?? 0];
 
     const assessedAt = new Date();
 
-    // 4-6. ONE atomic transaction covering every database write that
-    // constitutes the trip. Previously these three inserts ran sequentially
-    // and unguarded: a failure on the checkpoint or assessment insert left a
-    // committed trip with missing children, while the client was told the
-    // save failed. The Redis idempotency write is deliberately kept OUTSIDE
-    // the transaction — it is an external side effect that must not be
-    // rolled back, and must not be replayed on a retried transaction.
-    const tripId = await db.transaction(async (tx) => {
-      const [insertResult] = await tx.insert(routeguardTrips).values({
-        userId,
-        title: req.title,
-        originName,
-        originLat: Number(originCoords[0]).toFixed(6),
-        originLon: Number(originCoords[1]).toFixed(6),
-        destinationName,
-        destinationLat: Number(destCoords[0]).toFixed(6),
-        destinationLon: Number(destCoords[1]).toFixed(6),
-        departureTime: new Date(snapshot.departureTime || Date.now()),
-        selectedRouteId: selectedRoute.id,
-        routeSummary: selectedRoute.summary || `${originName} to ${destinationName}`,
-        vehicleType: 'car',
-        totalDistanceKm: Number(selectedRoute.totalDistanceKm).toFixed(2),
-        totalDurationMin: Math.round(selectedRoute.totalDurationMinutes),
-        routeGeometryGeojson: { type: 'LineString', coordinates: selectedRoute.geometry },
-        providerRouting: 'osrm',
-        status: 'planned',
-        contractVersion: '1.0.0',
+    let acquiredLock = false;
+    if (lockKey && typeof (cache as any).setIfNotExists === 'function') {
+      acquiredLock = await (cache as any).setIfNotExists(lockKey, 'pending', 15);
+    }
+
+    let tripId: number;
+    try {
+      // 4-6. ONE atomic transaction covering every database write that
+      // constitutes the trip. Unique (user_id, idempotency_key) prevents duplicates
+      // under concurrent double-click race conditions even if Redis misses.
+      tripId = await db.transaction(async (tx) => {
+        const [insertResult] = await tx.insert(routeguardTrips).values({
+          userId,
+          title: req.title,
+          originName,
+          originLat: Number(originCoords[0]).toFixed(6),
+          originLon: Number(originCoords[1]).toFixed(6),
+          destinationName,
+          destinationLat: Number(destCoords[0]).toFixed(6),
+          destinationLon: Number(destCoords[1]).toFixed(6),
+          departureTime: new Date(queryDepTime || Date.now()),
+          selectedRouteId: selectedRoute.id,
+          idempotencyKey: normalizedIdemKey ?? null,
+          routeSummary: selectedRoute.summary || `${originName} to ${destinationName}`,
+          vehicleType: 'car',
+          totalDistanceKm: Number(selectedRoute.totalDistanceKm).toFixed(2),
+          totalDurationMin: Math.round(selectedRoute.totalDurationMinutes),
+          routeGeometryGeojson: { type: 'LineString', coordinates: selectedRoute.geometry },
+          providerRouting: 'osrm',
+          status: 'planned',
+          contractVersion: '1.0.0',
+        });
+
+        const newTripId = Number(insertResult.insertId);
+
+        // 5. Insert checkpoints
+        if (selectedRoute.checkpoints && selectedRoute.checkpoints.length > 0) {
+          await tx.insert(routeguardTripCheckpoints).values(
+            selectedRoute.checkpoints.map((cp: any, idx: number) => ({
+              tripId: newTripId,
+              sequenceOrder: idx,
+              lat: Number(cp.coordinate?.lat ?? cp.lat).toFixed(6),
+              lon: Number(cp.coordinate?.lon ?? cp.lon).toFixed(6),
+              name: cp.name || cp.coordinate?.name || `Checkpoint #${idx}`,
+              segmentDistanceKm: Number(cp.segmentDistanceKm ?? 0).toFixed(2),
+              distanceFromStartKm: Number(cp.distanceFromStartKm ?? 0).toFixed(2),
+              estimatedArrivalTime: new Date(cp.estimatedArrivalTime || cp.estimatedArrival),
+              etaSource: cp.etaMethod || 'step_duration',
+              weatherSnapshotJson: cp.weather || null,
+              wrriScore: cp.risk?.score !== null && cp.risk?.score !== undefined ? Number(cp.risk.score).toFixed(4) : null,
+              riskTier: cp.risk?.tier || 'UNAVAILABLE',
+              riskStatus: cp.risk?.status || 'ok',
+            }))
+          );
+        }
+
+        // 6. Insert initial risk assessment
+        await tx.insert(routeguardTripRiskAssessments).values({
+          tripId: newTripId,
+          assessmentKind: 'plan',
+          routeId: selectedRoute.id,
+          compositeWrri: selectedRoute.overallRiskScore !== null && selectedRoute.overallRiskScore !== undefined
+            ? Number(selectedRoute.overallRiskScore).toFixed(4)
+            : null,
+          maxRiskTier: selectedRoute.overallRiskTier || 'UNAVAILABLE',
+          riskStatus: selectedRoute.weatherStatus || 'ok',
+          coverageDistancePct: Number((selectedRoute.weatherCoverage ?? 1.0) * 100).toFixed(2),
+          primaryHazard: selectedRoute.exposure?.primaryHazard || null,
+          rankingScore: selectedRoute.ranking?.compositeScore !== null && selectedRoute.ranking?.compositeScore !== undefined
+            ? Number(selectedRoute.ranking.compositeScore).toFixed(4)
+            : null,
+          weightsJson: { duration: 0.40, distance: 0.15, weatherRisk: 0.35, uncertainty: 0.10 },
+          modelVersion: 'wrri-v2',
+          explanationJson: { summary: selectedRoute.summary, reasonCode: selectedRoute.ranking?.reasonCode },
+          forecastFetchedAt: assessedAt,
+          assessedAt,
+        });
+
+        return newTripId;
       });
-
-      const newTripId = Number(insertResult.insertId);
-
-      // 5. Insert checkpoints
-      if (selectedRoute.checkpoints && selectedRoute.checkpoints.length > 0) {
-        await tx.insert(routeguardTripCheckpoints).values(
-          selectedRoute.checkpoints.map((cp: any, idx: number) => ({
-            tripId: newTripId,
-            sequenceOrder: idx,
-            lat: Number(cp.coordinate?.lat ?? cp.lat).toFixed(6),
-            lon: Number(cp.coordinate?.lon ?? cp.lon).toFixed(6),
-            name: cp.name || cp.coordinate?.name || `Checkpoint #${idx}`,
-            segmentDistanceKm: Number(cp.segmentDistanceKm ?? 0).toFixed(2),
-            distanceFromStartKm: Number(cp.distanceFromStartKm ?? 0).toFixed(2),
-            estimatedArrivalTime: new Date(cp.estimatedArrivalTime || cp.estimatedArrival),
-            etaSource: cp.etaMethod || 'step_duration',
-            weatherSnapshotJson: cp.weather || null,
-            wrriScore: cp.risk?.score !== null && cp.risk?.score !== undefined ? Number(cp.risk.score).toFixed(4) : null,
-            riskTier: cp.risk?.tier || 'UNAVAILABLE',
-            riskStatus: cp.risk?.status || 'ok',
-          }))
-        );
+    } catch (err: any) {
+      const errCode = err?.code || err?.cause?.code;
+      if (errCode === 'ER_DUP_ENTRY' && normalizedIdemKey) {
+        const [winnerTrip] = await db
+          .select()
+          .from(routeguardTrips)
+          .where(
+            and(
+              eq(routeguardTrips.userId, userId),
+              eq(routeguardTrips.idempotencyKey, normalizedIdemKey)
+            )
+          )
+          .limit(1);
+        if (winnerTrip) {
+          if (idemKey) {
+            await cache.set(idemKey, winnerTrip.id.toString(), 86400);
+          }
+          return { tripId: winnerTrip.id, trip: winnerTrip };
+        }
       }
-
-      // 6. Insert initial risk assessment
-      await tx.insert(routeguardTripRiskAssessments).values({
-        tripId: newTripId,
-        assessmentKind: 'plan',
-        routeId: selectedRoute.id,
-        compositeWrri: selectedRoute.overallRiskScore !== null && selectedRoute.overallRiskScore !== undefined
-          ? Number(selectedRoute.overallRiskScore).toFixed(4)
-          : null,
-        maxRiskTier: selectedRoute.overallRiskTier || 'UNAVAILABLE',
-        riskStatus: selectedRoute.weatherStatus || 'ok',
-        coverageDistancePct: Number((selectedRoute.weatherCoverage ?? 1.0) * 100).toFixed(2),
-        primaryHazard: selectedRoute.exposure?.primaryHazard || null,
-        rankingScore: selectedRoute.ranking?.compositeScore !== null && selectedRoute.ranking?.compositeScore !== undefined
-          ? Number(selectedRoute.ranking.compositeScore).toFixed(4)
-          : null,
-        weightsJson: { duration: 0.40, distance: 0.15, weatherRisk: 0.35, uncertainty: 0.10 },
-        modelVersion: 'wrri-v2',
-        explanationJson: { summary: selectedRoute.summary, reasonCode: selectedRoute.ranking?.reasonCode },
-        forecastFetchedAt: assessedAt,
-        assessedAt,
-      });
-
-      return newTripId;
-    });
+      throw err;
+    } finally {
+      if (lockKey && acquiredLock) {
+        await cache.del(lockKey);
+      }
+    }
 
     // 7. Store idempotency key if provided (TTL 24 hours).
     // Outside the transaction: external side effect, not part of the DB unit.

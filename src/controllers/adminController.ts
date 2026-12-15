@@ -64,12 +64,29 @@ export const getUser = asyncHandler(async (req: AuthRequest, res: Response): Pro
 
 // Update user (admin)
 export const updateUser = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
-    const userId = parseInt(req.params.id);
-    const { role, isActive } = req.body;
+    const userId = parseInt(req.params.id, 10);
+    const { role, isActive } = req.body || {};
 
     const updates: Record<string, any> = {};
-    if (role !== undefined) updates.role = role;
-    if (isActive !== undefined) updates.isActive = isActive;
+    if (role !== undefined) {
+        if (!['user', 'manager', 'admin'].includes(role)) {
+            errorResponse(res, 'Invalid role', 400);
+            return;
+        }
+        updates.role = role;
+    }
+    if (isActive !== undefined) {
+        if (typeof isActive !== 'boolean') {
+            errorResponse(res, 'isActive must be boolean', 400);
+            return;
+        }
+        updates.isActive = isActive;
+    }
+
+    if (Object.keys(updates).length === 0) {
+        errorResponse(res, 'No valid fields provided', 400);
+        return;
+    }
 
     await db.update(users).set(updates).where(eq(users.id, userId));
 

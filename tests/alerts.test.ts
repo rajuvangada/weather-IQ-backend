@@ -27,13 +27,14 @@ describe('Alerts API', () => {
             .post('/api/locations')
             .set('Authorization', `Bearer ${authToken}`)
             .send({
+                locationName: 'Tokyo, JP',
                 city: 'Tokyo',
                 country: 'JP',
                 latitude: '35.6762',
                 longitude: '139.6503',
             });
 
-        locationId = locationRes.body.data.location.id;
+        locationId = locationRes.body.data.id;
     });
 
     describe('Alert Rules', () => {
@@ -55,8 +56,8 @@ describe('Alerts API', () => {
                     .expect(201);
 
                 expect(res.body.success).toBe(true);
-                expect(res.body.data.rule).toBeDefined();
-                ruleId = res.body.data.rule.id;
+                expect(res.body.data).toBeDefined();
+                ruleId = res.body.data.id;
             });
 
             it('should reject rule without required fields', async () => {
@@ -76,8 +77,8 @@ describe('Alerts API', () => {
                     .expect(200);
 
                 expect(res.body.success).toBe(true);
-                expect(Array.isArray(res.body.data.rules)).toBe(true);
-                expect(res.body.data.rules.length).toBeGreaterThan(0);
+                expect(Array.isArray(res.body.data)).toBe(true);
+                expect(res.body.data.length).toBeGreaterThan(0);
             });
         });
 
@@ -89,7 +90,7 @@ describe('Alerts API', () => {
                     .expect(200);
 
                 expect(res.body.success).toBe(true);
-                expect(Array.isArray(res.body.data.templates)).toBe(true);
+                expect(Array.isArray(res.body.data)).toBe(true);
             });
         });
 

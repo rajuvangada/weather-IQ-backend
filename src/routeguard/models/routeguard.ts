@@ -32,6 +32,7 @@ export const routeguardTrips = mysqlTable(
     destinationLon: decimal('destination_lon', { precision: 10, scale: 6 }).notNull(),
     departureTime: timestamp('departure_time').notNull(),
     selectedRouteId: varchar('selected_route_id', { length: 64 }),
+    idempotencyKey: varchar('idempotency_key', { length: 128 }),
     routeSummary: varchar('route_summary', { length: 255 }),
     vehicleType: varchar('vehicle_type', { length: 50 }).default('car'),
     totalDistanceKm: decimal('total_distance_km', { precision: 8, scale: 2 }).notNull(),
@@ -51,6 +52,7 @@ export const routeguardTrips = mysqlTable(
     userIdStatusIdx: index('idx_trips_user_status').on(table.userId, table.status),
     userIdDepTimeIdx: index('idx_trips_user_dep_time').on(table.userId, table.departureTime),
     statusIdx: index('idx_trips_status').on(table.status),
+    userIdIdempotencyUnique: uniqueIndex('uniq_trips_user_idem').on(table.userId, table.idempotencyKey),
   })
 );
 

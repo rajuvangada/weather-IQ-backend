@@ -1,14 +1,51 @@
 import request from 'supertest';
 import app from '../src/app';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import { db } from '../src/config/database';
+import { users } from '../src/models/index';
+import { inArray } from 'drizzle-orm';
 
 describe('RBAC Verification', () => {
     const JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key';
 
-    // Mock user tokens
-    const adminToken = jwt.sign({ userId: 1, email: 'admin@test.com', role: 'admin' }, JWT_SECRET);
-    const managerToken = jwt.sign({ userId: 2, email: 'manager@test.com', role: 'manager' }, JWT_SECRET);
-    const userToken = jwt.sign({ userId: 3, email: 'user@test.com', role: 'user' }, JWT_SECRET);
+    let adminToken: string;
+    let managerToken: string;
+    let userToken: string;
+    const createdUserIds: number[] = [];
+
+    beforeAll(async () => {
+        const suffix = `${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+        const password = await bcrypt.hash('TestPassword123!', 10);
+
+        const seedSpecs: Array<{ email: string; name: string; role: 'admin' | 'manager' | 'user' }> = [
+            { email: `rbac_admin_${suffix}@test.com`, name: 'RBAC Admin', role: 'admin' },
+            { email: `rbac_manager_${suffix}@test.com`, name: 'RBAC Manager', role: 'manager' },
+            { email: `rbac_user_${suffix}@test.com`, name: 'RBAC User', role: 'user' },
+        ];
+
+        for (const spec of seedSpecs) {
+            const [res] = await db.insert(users).values({
+                email: spec.email,
+                password,
+                name: spec.name,
+                role: spec.role,
+                isActive: true,
+            });
+            const id = Number((res as any).insertId);
+            createdUserIds.push(id);
+            const tok = jwt.sign({ userId: id, email: spec.email, role: spec.role }, JWT_SECRET);
+            if (spec.role === 'admin') adminToken = tok;
+            if (spec.role === 'manager') managerToken = tok;
+            if (spec.role === 'user') userToken = tok;
+        }
+    });
+
+    afterAll(async () => {
+        if (createdUserIds.length > 0) {
+            await db.delete(users).where(inArray(users.id, createdUserIds));
+        }
+    });
 
     describe('Admin Route Protection (/api/admin/*)', () => {
         const adminEndpoints = [

@@ -15,6 +15,8 @@
     "db:studio": "tsx node_modules/drizzle-kit/bin.cjs studio",
     "db:migrate:phase3": "tsx scripts/migration-phase3.ts",
     "db:migrate:phase3:rollback": "tsx scripts/migration-phase3.ts --rollback",
+    "db:migrate:wave1": "tsx scripts/migration-wave1.ts",
+    "db:migrate:wave1:rollback": "tsx scripts/migration-wave1.ts --rollback",
     "test:isolated": "node scripts/run-isolated-tests.mjs",
     "db:build:base": "node scripts/build-base-schema.mjs",
     "db:generate:base": "npm run db:build:base && npx drizzle-kit generate --config=drizzle.base.config.ts",

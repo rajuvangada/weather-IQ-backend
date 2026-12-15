@@ -69,7 +69,7 @@ describe('Groups API', () => {
                 .expect(200);
 
             expect(res.body.success).toBe(true);
-            expect(Array.isArray(res.body.data.groups)).toBe(true);
+            expect(Array.isArray(res.body.data)).toBe(true);
         });
     });
 
