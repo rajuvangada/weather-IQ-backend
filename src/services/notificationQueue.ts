@@ -4,6 +4,7 @@ import { notifications, alerts } from '../models/alert.js';
 import { users, userPreferences } from '../models/user.js';
 import { locations } from '../models/location.js';
 import { eq, and } from 'drizzle-orm';
+import { createBullRedisOptions } from '../config/bullRedis.js';
 import emailService from './emailService.js';
 import smsService from './smsService.js';
 import webhookService from './webhookService.js';
@@ -15,8 +16,6 @@ interface NotificationJob {
     channels: string[];
 }
 
-const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
-
 class NotificationQueue {
     private queue: Bull.Queue<NotificationJob> | null = null;
     private isInitialized: boolean = false;
@@ -25,39 +24,15 @@ class NotificationQueue {
         if (this.isInitialized) return;
 
         try {
-            const redisOpts = process.env.REDIS_URL || {
-                redis: {
-                    host: process.env.REDIS_HOST || 'localhost',
-                    port: parseInt(process.env.REDIS_PORT || '6379'),
-                    password: process.env.REDIS_PASSWORD || undefined,
-                    tls: (process.env.REDIS_TLS === 'true' || (process.env.REDIS_HOST && process.env.REDIS_HOST.includes('upstash.io'))) ? { rejectUnauthorized: false } : undefined,
+            this.queue = new Bull('notifications', createBullRedisOptions({
+                attempts: 3,
+                backoff: {
+                    type: 'exponential',
+                    delay: 2000,
                 },
-            };
-
-            this.queue = typeof redisOpts === 'string'
-                ? new Bull('notifications', redisOpts, {
-                    defaultJobOptions: {
-                        attempts: 3,
-                        backoff: {
-                            type: 'exponential',
-                            delay: 2000,
-                        },
-                        removeOnComplete: 100,
-                        removeOnFail: 50,
-                    },
-                })
-                : new Bull('notifications', {
-                    ...redisOpts,
-                    defaultJobOptions: {
-                        attempts: 3,
-                        backoff: {
-                            type: 'exponential',
-                            delay: 2000,
-                        },
-                        removeOnComplete: 100,
-                        removeOnFail: 50,
-                    },
-                });
+                removeOnComplete: 100,
+                removeOnFail: 50,
+            }));
 
             this.queue.on('error', (error) => {
                 // Handle queue connection errors gracefully

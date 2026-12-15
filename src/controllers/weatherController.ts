@@ -280,15 +280,23 @@ export const getHistoricalWeather = asyncHandler(async (req: AuthRequest, res: R
     successResponse(res, { location, history: historicalData });
 });
 
-// Get radar imagery tile URLs
+const RADAR_LAYER_MAP: Record<string, string> = {
+    precipitation: 'precipitation_new',
+    temperature: 'temp_new',
+    wind: 'wind_new',
+    clouds: 'clouds_new',
+    pressure: 'pressure_new',
+};
+
+// Get radar imagery tile URLs (proxied server-side so OWM API key never leaks to clients)
 export const getRadarImagery = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const locationId = parseInt(req.params.locationId);
+    const locationId = parseInt(req.params.locationId, 10);
 
     const [location] = await db
         .select()
         .from(locations)
-        .where(and(eq(locations.id, locationId), eq(locations.userId, user.id)))
+        .where(and(eq(locations.id, locationId), eq(locations.userId, user.id), eq(locations.isDeleted, false)))
         .limit(1);
 
     if (!location) {
@@ -296,17 +304,16 @@ export const getRadarImagery = asyncHandler(async (req: AuthRequest, res: Respon
         return;
     }
 
-    const OWM_API_KEY = process.env.OWM_API_KEY;
     const lat = parseFloat(location.latitude);
     const lon = parseFloat(location.longitude);
+    const configured = Boolean(process.env.OPENWEATHERMAP_API_KEY);
 
-    // OpenWeatherMap weather map tile layers
     const layers = {
-        precipitation: `https://tile.openweathermap.org/map/precipitation_new/{z}/{x}/{y}.png?appid=${OWM_API_KEY}`,
-        temperature: `https://tile.openweathermap.org/map/temp_new/{z}/{x}/{y}.png?appid=${OWM_API_KEY}`,
-        wind: `https://tile.openweathermap.org/map/wind_new/{z}/{x}/{y}.png?appid=${OWM_API_KEY}`,
-        clouds: `https://tile.openweathermap.org/map/clouds_new/{z}/{x}/{y}.png?appid=${OWM_API_KEY}`,
-        pressure: `https://tile.openweathermap.org/map/pressure_new/{z}/{x}/{y}.png?appid=${OWM_API_KEY}`,
+        precipitation: `/api/weather/radar/${locationId}/tile/precipitation/{z}/{x}/{y}`,
+        temperature: `/api/weather/radar/${locationId}/tile/temperature/{z}/{x}/{y}`,
+        wind: `/api/weather/radar/${locationId}/tile/wind/{z}/{x}/{y}`,
+        clouds: `/api/weather/radar/${locationId}/tile/clouds/{z}/{x}/{y}`,
+        pressure: `/api/weather/radar/${locationId}/tile/pressure/{z}/{x}/{y}`,
     };
 
     successResponse(res, {
@@ -314,18 +321,29 @@ export const getRadarImagery = asyncHandler(async (req: AuthRequest, res: Respon
         layers,
         center: { lat, lon },
         zoom: 8,
+        available: configured,
     });
 });
 
-// Get official weather alerts
-export const getWeatherAlerts = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+// Proxy radar PNG tiles without exposing OPENWEATHERMAP_API_KEY
+export const getRadarTile = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
     const user = req.user!;
-    const locationId = parseInt(req.params.locationId);
+    const locationId = parseInt(req.params.locationId, 10);
+    const layerKey = String(req.params.layer || '');
+    const z = parseInt(req.params.z, 10);
+    const x = parseInt(req.params.x, 10);
+    const y = parseInt(req.params.y, 10);
+
+    const owmLayer = RADAR_LAYER_MAP[layerKey];
+    if (!owmLayer || !Number.isInteger(z) || z < 0 || z > 18 || !Number.isInteger(x) || x < 0 || !Number.isInteger(y) || y < 0) {
+        errorResponse(res, 'Invalid radar tile parameters', 400);
+        return;
+    }
 
     const [location] = await db
-        .select()
+        .select({ id: locations.id })
         .from(locations)
-        .where(and(eq(locations.id, locationId), eq(locations.userId, user.id)))
+        .where(and(eq(locations.id, locationId), eq(locations.userId, user.id), eq(locations.isDeleted, false)))
         .limit(1);
 
     if (!location) {
@@ -333,7 +351,53 @@ export const getWeatherAlerts = asyncHandler(async (req: AuthRequest, res: Respo
         return;
     }
 
-    const OWM_API_KEY = process.env.OWM_API_KEY;
+    const owmApiKey = process.env.OPENWEATHERMAP_API_KEY;
+    if (!owmApiKey) {
+        errorResponse(res, 'Radar tile provider is not configured', 503);
+        return;
+    }
+
+    try {
+        const { default: axios } = await import('axios');
+        const tileRes = await axios.get(`https://tile.openweathermap.org/map/${owmLayer}/${z}/${x}/${y}.png`, {
+            params: { appid: owmApiKey },
+            responseType: 'arraybuffer',
+            timeout: 8000,
+        });
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.send(Buffer.from(tileRes.data));
+    } catch {
+        errorResponse(res, 'Failed to fetch radar tile from upstream provider', 502);
+    }
+});
+
+// Get official weather alerts
+export const getWeatherAlerts = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+    const user = req.user!;
+    const locationId = parseInt(req.params.locationId, 10);
+
+    const [location] = await db
+        .select()
+        .from(locations)
+        .where(and(eq(locations.id, locationId), eq(locations.userId, user.id), eq(locations.isDeleted, false)))
+        .limit(1);
+
+    if (!location) {
+        errorResponse(res, 'Location not found', 404);
+        return;
+    }
+
+    const owmApiKey = process.env.OPENWEATHERMAP_API_KEY;
+    if (!owmApiKey) {
+        successResponse(res, {
+            location: location.city,
+            alerts: [],
+            available: false,
+            reason: 'OPENWEATHERMAP_API_KEY not configured',
+        });
+        return;
+    }
 
     try {
         const { default: axios } = await import('axios');
@@ -341,7 +405,7 @@ export const getWeatherAlerts = asyncHandler(async (req: AuthRequest, res: Respo
             params: {
                 lat: parseFloat(location.latitude),
                 lon: parseFloat(location.longitude),
-                appid: OWM_API_KEY,
+                appid: owmApiKey,
                 exclude: 'minutely,hourly,daily,current',
             },
             timeout: 10000,
@@ -351,6 +415,7 @@ export const getWeatherAlerts = asyncHandler(async (req: AuthRequest, res: Respo
 
         successResponse(res, {
             location: location.city,
+            available: true,
             alerts: weatherAlerts.map((alert: any) => ({
                 event: alert.event,
                 sender: alert.sender_name,
@@ -360,9 +425,13 @@ export const getWeatherAlerts = asyncHandler(async (req: AuthRequest, res: Respo
                 tags: alert.tags || [],
             })),
         });
-    } catch (error) {
-        // Fallback: return empty alerts
-        successResponse(res, { location: location.city, alerts: [] });
+    } catch (error: any) {
+        const status = error?.response?.status;
+        const reason =
+            status === 401 || status === 403
+                ? 'Official weather warnings require an OpenWeatherMap One Call 3.0 subscription'
+                : 'Official weather warnings temporarily unavailable';
+        successResponse(res, { location: location.city, alerts: [], available: false, reason });
     }
 });
 
@@ -400,6 +469,7 @@ export default {
     refreshWeather,
     getHistoricalWeather,
     getRadarImagery,
+    getRadarTile,
     getWeatherAlerts,
     getMLPredictions,
 };

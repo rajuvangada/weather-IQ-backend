@@ -186,24 +186,32 @@ export class RouteguardService {
     };
 
     // 5. Store snapshot in Redis under plan:{planId} (TTL 30 min) per Blueprint §8.3
-    try {
-      if (planId) {
-        await cache.set(
-          `plan:${planId}`,
-          response,
-          WRRI_V2_PARAMETERS.planTtlMinutes * 60
-        );
+    // Guard against exceeding Upstash Redis 10 MB request cap.
+    const MAX_REDIS_PAYLOAD_BYTES = 4 * 1024 * 1024;
+    const responseBytes = Buffer.byteLength(JSON.stringify(response), 'utf8');
+    if (responseBytes <= MAX_REDIS_PAYLOAD_BYTES) {
+      try {
+        if (planId) {
+          await cache.set(
+            `plan:${planId}`,
+            response,
+            WRRI_V2_PARAMETERS.planTtlMinutes * 60
+          );
+        }
+      } catch (e) {
+        response.planId = null;
+        response.warnings.push('Failed to store plan snapshot in Redis cache.');
       }
-    } catch (e) {
-      response.planId = null;
-      response.warnings.push('Failed to store plan snapshot in Redis cache.');
-    }
 
-    // 6. Cache valid route plan response in Redis for 10 minutes (600s)
-    try {
-      await cache.set(cacheKey, response, 600);
-    } catch (e) {
-      // non-blocking cache write failure
+      // 6. Cache valid route plan response in Redis for 10 minutes (600s)
+      try {
+        await cache.set(cacheKey, response, 600);
+      } catch (e) {
+        // non-blocking cache write failure
+      }
+    } else {
+      response.planId = null;
+      response.warnings.push('Route plan response exceeded cache size safety threshold.');
     }
 
     return response;

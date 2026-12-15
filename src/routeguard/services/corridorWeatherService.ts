@@ -218,6 +218,11 @@ export function selectForecastForEta(
 }
 
 export class CorridorWeatherService {
+  private inFlightCells = new Map<
+    string,
+    Promise<{ series: ForecastSeries; cacheStatus: CacheStatus; cacheAgeSeconds: number }>
+  >();
+
   /**
    * Rounds coordinates to 0.1 deg (~11 km) grid cell (Blueprint §10.5)
    */
@@ -239,8 +244,26 @@ export class CorridorWeatherService {
 
   /**
    * Retrieves forecast series for a grid cell using 15m fresh TTL and 6h stale window (Blueprint §10.5)
+   * Coalesces concurrent requests for the same grid cell across candidate routes.
    */
   async getForecastSeriesForCell(
+    cell: { lat: number; lon: number },
+    etaIso: string
+  ): Promise<{ series: ForecastSeries; cacheStatus: CacheStatus; cacheAgeSeconds: number }> {
+    const flightKey = `${cell.lat.toFixed(2)}:${cell.lon.toFixed(2)}`;
+    const existingFlight = this.inFlightCells.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const promise = this.fetchForecastSeriesForCellInternal(cell, etaIso).finally(() => {
+      this.inFlightCells.delete(flightKey);
+    });
+    this.inFlightCells.set(flightKey, promise);
+    return promise;
+  }
+
+  private async fetchForecastSeriesForCellInternal(
     cell: { lat: number; lon: number },
     etaIso: string
   ): Promise<{ series: ForecastSeries; cacheStatus: CacheStatus; cacheAgeSeconds: number }> {

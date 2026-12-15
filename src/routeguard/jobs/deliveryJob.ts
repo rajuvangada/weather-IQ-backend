@@ -18,6 +18,7 @@
  */
 import Bull from 'bull';
 import { deliveryService, type DeliveryRunResult } from '../services/deliveryService.js';
+import { createBullRedisOptions } from '../../config/bullRedis.js';
 
 export const ROUTEGUARD_DELIVERY_QUEUE = 'routeguard-delivery';
 
@@ -37,33 +38,14 @@ export class DeliveryJob {
   async initialize(): Promise<void> {
     if (this.queue) return;
 
-    const redisOpts = process.env.REDIS_URL || {
-      redis: {
-        host: process.env.REDIS_HOST || 'localhost',
-        port: parseInt(process.env.REDIS_PORT || '6379'),
-        password: process.env.REDIS_PASSWORD || undefined,
-        tls:
-          process.env.REDIS_TLS === 'true' ||
-          (process.env.REDIS_HOST && process.env.REDIS_HOST.includes('upstash.io'))
-            ? { rejectUnauthorized: false }
-            : undefined,
-      },
-    };
-
-    const defaultJobOptions = {
+    const queueOptions = createBullRedisOptions({
       attempts: 3,
       backoff: { type: 'exponential' as const, delay: 2000 },
       removeOnComplete: 100,
       removeOnFail: 50,
-    };
+    });
 
-    this.queue =
-      typeof redisOpts === 'string'
-        ? new Bull<DeliveryJobData>(ROUTEGUARD_DELIVERY_QUEUE, redisOpts, { defaultJobOptions })
-        : new Bull<DeliveryJobData>(ROUTEGUARD_DELIVERY_QUEUE, {
-            ...(redisOpts as object),
-            defaultJobOptions,
-          });
+    this.queue = new Bull<DeliveryJobData>(ROUTEGUARD_DELIVERY_QUEUE, queueOptions);
 
     this.queue.on('error', () => {
       // Connection noise must not crash the process.
@@ -117,6 +99,7 @@ export class DeliveryJob {
       this.interval = setInterval(() => {
         void this.drain(20);
       }, everyMs);
+      this.interval.unref?.();
     }
   }
 

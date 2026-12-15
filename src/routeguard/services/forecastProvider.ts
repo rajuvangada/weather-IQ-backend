@@ -95,7 +95,10 @@ export class OwmForecastAdapter implements ForecastProvider {
       }
 
       const fetchedAt = new Date().toISOString();
-      const steps: ForecastStep[] = response.data.list.map((item: any) => {
+      const steps: ForecastStep[] = [];
+      let skippedMissingVisibility = 0;
+
+      for (const item of response.data.list) {
         const t = new Date(item.dt * 1000).toISOString();
 
         // 1. Temperature
@@ -110,8 +113,13 @@ export class OwmForecastAdapter implements ForecastProvider {
           throw new ProviderError('Missing or invalid wind speed in OWM step', this.id, 502, true);
         }
 
-        // 3. Visibility
+        // 3. Visibility: skip isolated steps where OWM omits visibility rather than invalidating an entire 5-day series;
+        // still reject if visibility is physically out of bounds or missing across all steps.
         const vis = item.visibility;
+        if (vis === undefined || vis === null) {
+          skippedMissingVisibility++;
+          continue;
+        }
         if (typeof vis !== 'number' || isNaN(vis) || vis < PHYSICAL_BOUNDS.visMeters.min || vis > PHYSICAL_BOUNDS.visMeters.max) {
           throw new ProviderError('Missing or invalid visibility in OWM step', this.id, 502, true);
         }
@@ -141,7 +149,7 @@ export class OwmForecastAdapter implements ForecastProvider {
           ? Math.min(1.0, Math.max(0.0, item.pop))
           : null;
 
-        return {
+        steps.push({
           t,
           values: {
             tempC: Math.round(temp * 10) / 10,
@@ -155,8 +163,19 @@ export class OwmForecastAdapter implements ForecastProvider {
             description: item.weather?.[0]?.description || 'clear',
             icon: item.weather?.[0]?.icon || '01d',
           },
-        };
-      });
+        });
+      }
+
+      if (steps.length === 0) {
+        throw new ProviderError(
+          skippedMissingVisibility > 0
+            ? 'Missing or invalid visibility in OWM step'
+            : 'No valid forecast steps in OWM response',
+          this.id,
+          502,
+          true
+        );
+      }
 
       return {
         providerId: this.id,
@@ -336,7 +355,18 @@ export class ForecastProviderRegistry {
     weatherapi: 0,
   };
 
+  private isProviderConfigured(providerId: 'openweathermap' | 'weatherapi'): boolean {
+    const configured =
+      providerId === 'openweathermap'
+        ? !!process.env.OPENWEATHERMAP_API_KEY
+        : !!process.env.WEATHERAPI_KEY;
+    this.statusMap[providerId].configured = configured;
+    return configured;
+  }
+
   getStatus() {
+    this.isProviderConfigured('openweathermap');
+    this.isProviderConfigured('weatherapi');
     return {
       openweathermap: { ...this.statusMap.openweathermap },
       weatherapi: { ...this.statusMap.weatherapi },
@@ -385,7 +415,7 @@ export class ForecastProviderRegistry {
 
     for (const provider of providers) {
       const pid = provider.id as 'openweathermap' | 'weatherapi';
-      if (!this.statusMap[pid].configured) continue;
+      if (!this.isProviderConfigured(pid)) continue;
       if (this.isCircuitOpen(pid)) continue;
 
       // Skip provider if ETA exceeds its max horizon

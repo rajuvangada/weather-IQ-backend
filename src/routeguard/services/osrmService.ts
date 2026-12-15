@@ -2,6 +2,102 @@ import axios, { AxiosError } from 'axios';
 import { ROUTING_DEADLINES } from '@weatheriq/shared';
 import { GeoPoint } from './types.js';
 
+const MAX_SNAP_DISTANCE_KM = 50;
+const MAX_DRIVING_ROUTE_KM = 5000;
+const MAX_GEOMETRY_POINTS = 1500;
+const MIN_TRIP_DISPLACEMENT_KM = 0.2;
+
+function greatCircleKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isNullIsland(p: GeoPoint): boolean {
+  return Math.abs(p.lat) < 0.0001 && Math.abs(p.lon) < 0.0001;
+}
+
+function validateCoordinate(p: GeoPoint, label: string): void {
+  if (
+    !p ||
+    !Number.isFinite(p.lat) ||
+    !Number.isFinite(p.lon) ||
+    p.lat < -90 ||
+    p.lat > 90 ||
+    p.lon < -180 ||
+    p.lon > 180
+  ) {
+    throw new RoutingError('VALIDATION_FAILED', `Invalid coordinates for ${label}.`, 400, false);
+  }
+  if (isNullIsland(p)) {
+    throw new RoutingError(
+      'ROUTING_NO_ROUTE_FOUND',
+      `No valid continuous driving route is available: ${label} is at ocean origin [0, 0].`,
+      400,
+      false
+    );
+  }
+}
+
+function decimateGeometry(geometry: [number, number][]): [number, number][] {
+  if (geometry.length <= MAX_GEOMETRY_POINTS) {
+    return geometry;
+  }
+  const out: [number, number][] = [];
+  const step = (geometry.length - 1) / (MAX_GEOMETRY_POINTS - 1);
+  for (let i = 0; i < MAX_GEOMETRY_POINTS - 1; i++) {
+    out.push(geometry[Math.floor(i * step)]);
+  }
+  out.push(geometry[geometry.length - 1]);
+  return out;
+}
+
+function routeUsesFerry(route: any): boolean {
+  if (!Array.isArray(route?.legs)) return false;
+  for (const leg of route.legs) {
+    if (!Array.isArray(leg?.steps)) continue;
+    for (const step of leg.steps) {
+      if (typeof step?.mode === 'string' && step.mode.toLowerCase() === 'ferry') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function validateSnappedWaypoints(requestedPoints: GeoPoint[], osrmWaypoints: any): void {
+  if (!Array.isArray(osrmWaypoints) || osrmWaypoints.length !== requestedPoints.length) {
+    return;
+  }
+  for (let i = 0; i < requestedPoints.length; i++) {
+    const snapped = osrmWaypoints[i]?.location;
+    if (!Array.isArray(snapped) || snapped.length < 2) continue;
+    const [snappedLon, snappedLat] = snapped;
+    if (!Number.isFinite(snappedLat) || !Number.isFinite(snappedLon)) continue;
+    const snapKm = greatCircleKm(
+      requestedPoints[i].lat,
+      requestedPoints[i].lon,
+      snappedLat,
+      snappedLon
+    );
+    if (snapKm > MAX_SNAP_DISTANCE_KM) {
+      throw new RoutingError(
+        'ROUTING_NO_ROUTE_FOUND',
+        `No valid continuous driving route is available: location is ${Math.round(snapKm)} km from the nearest drivable road network.`,
+        400,
+        false
+      );
+    }
+  }
+}
+
 export interface OSRMRouteStep {
   distance: number; // metres
   duration: number; // seconds
@@ -80,9 +176,34 @@ export class OSRMService {
     waypoints: GeoPoint[] = []
   ): Promise<OSRMRouteResult[]> {
     const validWaypoints = Array.isArray(waypoints) ? waypoints : [];
+    const points = [origin, ...validWaypoints, destination];
+
+    validateCoordinate(origin, 'origin');
+    validWaypoints.forEach((wp, idx) => validateCoordinate(wp, `waypoint ${idx + 1}`));
+    validateCoordinate(destination, 'destination');
+
+    if (validWaypoints.length === 0) {
+      const directKm = greatCircleKm(origin.lat, origin.lon, destination.lat, destination.lon);
+      if (directKm < MIN_TRIP_DISPLACEMENT_KM) {
+        throw new RoutingError(
+          'ROUTING_SAME_ORIGIN_DESTINATION',
+          'Origin and destination refer to the same location. Please choose a destination at least 200m away.',
+          400,
+          false
+        );
+      }
+      if (directKm > MAX_DRIVING_ROUTE_KM) {
+        throw new RoutingError(
+          'ROUTING_NO_ROUTE_FOUND',
+          'No valid continuous driving route is available between these locations.',
+          400,
+          false
+        );
+      }
+    }
+
     const hasWaypoints = validWaypoints.length > 0;
     const useAlternatives = !hasWaypoints && alternatives;
-    const points = [origin, ...validWaypoints, destination];
     const coords = points.map((p) => `${p.lon},${p.lat}`).join(';');
     const url = `${this.baseUrl}/route/v1/driving/${coords}`;
 
@@ -119,14 +240,19 @@ export class OSRMService {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), currentTimeout);
 
+      const reqParams: Record<string, string> = {
+        overview: 'full',
+        geometries: 'geojson',
+        alternatives: useAlternatives ? 'true' : 'false',
+        steps: 'true',
+      };
+      if (process.env.OSRM_SUPPORTS_EXCLUDE === 'true') {
+        reqParams.exclude = 'ferry';
+      }
+
       try {
         const response = await axios.get(url, {
-          params: {
-            overview: 'full',
-            geometries: 'geojson',
-            alternatives: useAlternatives ? 'true' : 'false',
-            steps: 'true',
-          },
+          params: reqParams,
           signal: controller.signal,
           timeout: currentTimeout,
         });
@@ -138,7 +264,7 @@ export class OSRMService {
           if (data?.code === 'NoRoute' || data?.code === 'NoSegment') {
             throw new RoutingError(
               'ROUTING_NO_ROUTE_FOUND',
-              `No drivable route found between coordinates: ${data?.message || data?.code}`,
+              'No valid continuous driving route is available between the specified locations.',
               400,
               false
             );
@@ -151,9 +277,35 @@ export class OSRMService {
           );
         }
 
-        const initialRoutes: OSRMRouteResult[] = data.routes.map((r: any, idx: number) => {
+        validateSnappedWaypoints(points, data.waypoints);
+
+        const nonFerryRoutes = data.routes.filter((r: any) => !routeUsesFerry(r));
+        if (nonFerryRoutes.length === 0) {
+          throw new RoutingError(
+            'ROUTING_NO_ROUTE_FOUND',
+            'No valid continuous driving route is available (route requires a ferry or sea crossing).',
+            400,
+            false
+          );
+        }
+
+        const withinDistanceRoutes = nonFerryRoutes.filter(
+          (r: any) => typeof r.distance === 'number' && r.distance / 1000 <= MAX_DRIVING_ROUTE_KM
+        );
+        if (withinDistanceRoutes.length === 0) {
+          throw new RoutingError(
+            'ROUTING_NO_ROUTE_FOUND',
+            `No valid continuous driving route is available within ${MAX_DRIVING_ROUTE_KM} km continuous road limit.`,
+            400,
+            false
+          );
+        }
+
+        const initialRoutes: OSRMRouteResult[] = withinDistanceRoutes.map((r: any, idx: number) => {
           const geojsonCoords: [number, number][] = r.geometry?.coordinates || [];
-          const latLonGeometry: [number, number][] = geojsonCoords.map(([lon, lat]) => [lat, lon]);
+          const latLonGeometry = decimateGeometry(
+            geojsonCoords.map(([lon, lat]) => [lat, lon] as [number, number])
+          );
 
           const steps: OSRMRouteStep[] = (r.legs || []).flatMap((leg: any) =>
             (leg.steps || []).map((s: any) => ({
@@ -179,8 +331,9 @@ export class OSRMService {
           };
         });
 
-        // Ensure 3 candidate routes are returned when alternatives are requested (2-point corridors only)
-        if (useAlternatives && initialRoutes.length < 3) {
+        // Ensure candidate routes are returned when alternatives are requested (2-point corridors only)
+        if (useAlternatives && initialRoutes.length < 3 && initialRoutes[0]) {
+          const primaryDistance = initialRoutes[0].distanceMeters;
           try {
             const dLat = destination.lat - origin.lat;
             const dLon = destination.lon - origin.lon;
@@ -192,8 +345,6 @@ export class OSRMService {
               const pLat = -dLon / dist;
               const pLon = dLat / dist;
 
-              // Waypoint 1: Inland corridor offset
-              // Waypoint 2: Alternate/Coastal corridor offset
               const offsets = [
                 { lat: midLat + pLat * dist * 0.16, lon: midLon + pLon * dist * 0.16, defaultSummary: 'Inland Corridor' },
                 { lat: midLat - pLat * dist * 0.16, lon: midLon - pLon * dist * 0.16, defaultSummary: 'Alternate Corridor' },
@@ -204,15 +355,38 @@ export class OSRMService {
                 try {
                   const wpCoords = `${origin.lon},${origin.lat};${wp.lon.toFixed(4)},${wp.lat.toFixed(4)};${destination.lon},${destination.lat}`;
                   const wpUrl = `${this.baseUrl}/route/v1/driving/${wpCoords}`;
+                  const wpParams: Record<string, string> = {
+                    overview: 'full',
+                    geometries: 'geojson',
+                    steps: 'true',
+                  };
+                  if (process.env.OSRM_SUPPORTS_EXCLUDE === 'true') {
+                    wpParams.exclude = 'ferry';
+                  }
                   const wpRes = await axios.get(wpUrl, {
-                    params: { overview: 'full', geometries: 'geojson', steps: 'true' },
+                    params: wpParams,
                     timeout: 3000,
                   });
 
                   if (wpRes.data?.code === 'Ok' && wpRes.data?.routes?.[0]) {
                     const r = wpRes.data.routes[0];
+                    if (
+                      routeUsesFerry(r) ||
+                      r.distance / 1000 > MAX_DRIVING_ROUTE_KM ||
+                      r.distance > primaryDistance * 2.2
+                    ) {
+                      continue;
+                    }
+                    const wpPoint: GeoPoint = { lat: wp.lat, lon: wp.lon };
+                    try {
+                      validateSnappedWaypoints([origin, wpPoint, destination], wpRes.data.waypoints);
+                    } catch {
+                      continue;
+                    }
                     const geojsonCoords: [number, number][] = r.geometry?.coordinates || [];
-                    const latLonGeometry: [number, number][] = geojsonCoords.map(([lon, lat]) => [lat, lon]);
+                    const latLonGeometry = decimateGeometry(
+                      geojsonCoords.map(([lon, lat]) => [lat, lon] as [number, number])
+                    );
                     const steps: OSRMRouteStep[] = (r.legs || []).flatMap((leg: any) =>
                       (leg.steps || []).map((s: any) => ({
                         distance: s.distance || 0,
@@ -274,11 +448,11 @@ export class OSRMService {
             );
           }
 
-          // HTTP 400: Bad Request
+          // HTTP 400: Bad Request (sanitize provider syntax details)
           if (status === 400) {
             throw new RoutingError(
               'ROUTING_NO_ROUTE_FOUND',
-              axiosErr.response?.data?.message || 'Invalid coordinates or no route found',
+              'No valid continuous driving route found between the specified locations.',
               400,
               false
             );
@@ -297,13 +471,17 @@ export class OSRMService {
           }
         }
 
-        // Abort or Timeout errors
+        // Abort or Timeout errors (Axios 1.x throws CanceledError / ERR_CANCELED on AbortController.abort())
         const isTimeout =
+          axios.isCancel(err) ||
           err.code === 'ECONNABORTED' ||
           err.code === 'ETIMEDOUT' ||
+          err.code === 'ERR_CANCELED' ||
           err.name === 'AbortError' ||
+          err.name === 'CanceledError' ||
           err.message?.includes('timeout') ||
-          err.message?.includes('aborted');
+          err.message?.includes('aborted') ||
+          err.message?.toLowerCase() === 'canceled';
 
         if (isTimeout && attempt === 2) {
           throw new RoutingError(

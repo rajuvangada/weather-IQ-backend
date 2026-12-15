@@ -348,7 +348,8 @@ export function aggregateRouteRiskV2(
     }
   }
 
-  const coverageRatio = totalDistanceKm > 0 ? assessedDistanceKm / totalDistanceKm : 0;
+  const coverageRatio =
+    totalDistanceKm > 0 ? Math.min(1, Math.max(0, assessedDistanceKm / totalDistanceKm)) : 0;
 
   // Coverage threshold: ok if 1.0, partial if 0.80..1.0, unavailable if < 0.80
   let status: 'ok' | 'partial' | 'unavailable' = 'ok';

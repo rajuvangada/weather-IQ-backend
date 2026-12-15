@@ -2,6 +2,7 @@ import axios from 'axios';
 import crypto from 'crypto';
 import { NOMINATIM_LIMITS, GeocodeResult } from '@weatheriq/shared';
 import { redis, cache } from '../../config/redis.js';
+import { RoutingError } from './osrmService.js';
 
 export class GeocodingService {
   private inMemoryLastRequestMs = 0;
@@ -105,7 +106,34 @@ export class GeocodingService {
       return results;
     } catch (error: any) {
       console.error('Nominatim geocoding error:', error.message);
-      return [];
+      const isTimeout =
+        axios.isCancel(error) ||
+        error?.code === 'ECONNABORTED' ||
+        error?.code === 'ETIMEDOUT' ||
+        String(error?.message || '').toLowerCase().includes('timeout');
+      if (isTimeout) {
+        throw new RoutingError(
+          'GEOCODING_TIMEOUT',
+          'Location search timed out while waiting for geocoding provider. Please retry.',
+          504,
+          true
+        );
+      }
+      const status = error?.response?.status;
+      if (status === 429) {
+        throw new RoutingError(
+          'GEOCODING_RATE_LIMITED',
+          'Geocoding provider rate limit reached. Please wait a moment and retry.',
+          429,
+          true
+        );
+      }
+      throw new RoutingError(
+        'GEOCODING_PROVIDER_ERROR',
+        'Location search service is temporarily unavailable.',
+        502,
+        true
+      );
     }
   }
 }

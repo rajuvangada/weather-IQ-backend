@@ -15,6 +15,7 @@ router.get('/forecast/daily/:locationId', weatherController.getDailyForecast);
 router.get('/historical/:locationId', weatherController.getHistoricalWeather);
 router.post('/refresh/:locationId', weatherController.refreshWeather);
 router.get('/radar/:locationId', weatherController.getRadarImagery);
+router.get('/radar/:locationId/tile/:layer/:z/:x/:y', weatherController.getRadarTile);
 router.get('/alerts/:locationId', weatherController.getWeatherAlerts);
 router.get('/predictions/:locationId', weatherController.getMLPredictions);
 

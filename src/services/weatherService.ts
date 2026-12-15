@@ -3,8 +3,9 @@ import { cache } from '../config/redis.js';
 import { CACHE_TTL, API_ENDPOINTS } from '../utils/constants.js';
 import { GeocodingResult } from '../types/index.js';
 
-const OWM_API_KEY = process.env.OPENWEATHERMAP_API_KEY || '';
-const WEATHERAPI_KEY = process.env.WEATHERAPI_KEY || '';
+const getOwmKey = (): string => process.env.OPENWEATHERMAP_API_KEY || '';
+const getWeatherApiKey = (): string => process.env.WEATHERAPI_KEY || '';
+let uvRestrictedLogged = false;
 const BASE_URL = 'https://api.openweathermap.org/data/2.5';
 const WEATHERAPI_BASE = 'https://api.weatherapi.com/v1';
 
@@ -81,7 +82,8 @@ class WeatherService {
 
     // Fallback: Get weather from WeatherAPI.com
     private async getWeatherFromFallback(lat: number, lon: number): Promise<CurrentWeatherData | null> {
-        if (!WEATHERAPI_KEY) {
+        const weatherApiKey = getWeatherApiKey();
+        if (!weatherApiKey) {
             console.warn('WeatherAPI.com key not configured, fallback unavailable');
             return null;
         }
@@ -89,7 +91,7 @@ class WeatherService {
         try {
             const response = await axios.get(`${WEATHERAPI_BASE}/forecast.json`, {
                 params: {
-                    key: WEATHERAPI_KEY,
+                    key: weatherApiKey,
                     q: `${lat},${lon}`,
                     days: 1,
                     aqi: 'yes',
@@ -159,7 +161,7 @@ class WeatherService {
                 params: {
                     lat,
                     lon,
-                    appid: OWM_API_KEY,
+                    appid: getOwmKey(),
                     units: 'metric',
                 },
                 timeout: 10000,
@@ -228,10 +230,11 @@ class WeatherService {
                 params: {
                     lat,
                     lon,
-                    appid: OWM_API_KEY,
+                    appid: getOwmKey(),
                     units: 'metric',
                     cnt: 48,
                 },
+                timeout: 10000,
             });
 
             const forecast: HourlyForecast[] = response.data.list.map((item: any) => ({
@@ -266,12 +269,14 @@ class WeatherService {
                 params: {
                     lat,
                     lon,
-                    appid: OWM_API_KEY,
+                    appid: getOwmKey(),
                     units: 'metric',
                 },
+                timeout: 10000,
             });
 
-            // Group 3-hour forecasts by day
+            // Group 3-hour forecasts by local destination date using OWM city.timezone offset (seconds)
+            const tzOffsetSeconds = Number(response.data?.city?.timezone || 0);
             const dailyMap = new Map<string, {
                 temps: number[];
                 humidities: number[];
@@ -284,7 +289,8 @@ class WeatherService {
 
             response.data.list.forEach((item: any) => {
                 const date = new Date(item.dt * 1000);
-                const dayKey = date.toISOString().split('T')[0];
+                const localShifted = new Date((item.dt + tzOffsetSeconds) * 1000);
+                const dayKey = localShifted.toISOString().split('T')[0];
 
                 if (!dailyMap.has(dayKey)) {
                     dailyMap.set(dayKey, {
@@ -304,9 +310,9 @@ class WeatherService {
                 dayData.winds.push(item.wind.speed);
                 dayData.pops.push(item.pop || 0);
 
-                // Prioritize midday weather for icon/condition (around 12:00)
-                const hour = date.getHours();
-                if (hour >= 11 && hour <= 14) {
+                // Prioritize local midday weather for icon/condition (around 11:00-14:00 local time)
+                const localHour = localShifted.getUTCHours();
+                if (localHour >= 11 && localHour <= 14) {
                     dayData.conditions.unshift(item.weather[0].main);
                     dayData.icons.unshift(item.weather[0].icon);
                 } else {
@@ -341,27 +347,49 @@ class WeatherService {
 
     // Get UV Index
     async getUVIndex(lat: number, lon: number): Promise<number | null> {
-        try {
-            // Using One Call API 3.0 (if enabled) or fallback
-            // Note: OWM 3.0 requires a subscription but has a free tier (1000 calls/day)
-            const response = await axios.get('https://api.openweathermap.org/data/3.0/onecall', {
-                params: {
-                    lat,
-                    lon,
-                    appid: OWM_API_KEY,
-                    exclude: 'minutely,hourly,daily,alerts',
-                },
-            });
+        const owmKey = getOwmKey();
+        if (owmKey && !uvRestrictedLogged) {
+            try {
+                // Using One Call API 3.0 if subscription enabled
+                const response = await axios.get('https://api.openweathermap.org/data/3.0/onecall', {
+                    params: {
+                        lat,
+                        lon,
+                        appid: owmKey,
+                        exclude: 'minutely,hourly,daily,alerts',
+                    },
+                    timeout: 5000,
+                });
 
-            return response.data.current?.uvi || 0;
-        } catch (error) {
-            if (axios.isAxiosError(error) && error.response?.status === 401) {
-                console.warn('UV Index restricted: One Call 3.0 subscription required. Fallback to 0.');
-            } else {
-                console.error('Failed to fetch UV index:', error);
+                return response.data.current?.uvi ?? 0;
+            } catch (error) {
+                if (axios.isAxiosError(error) && (error.response?.status === 401 || error.response?.status === 403)) {
+                    uvRestrictedLogged = true;
+                    console.warn('UV Index restricted: One Call 3.0 subscription required. Trying WeatherAPI UV fallback.');
+                } else {
+                    console.error('Failed to fetch UV index:', (error as any)?.message);
+                }
             }
-            return 0;
         }
+
+        // Real UV fallback from WeatherAPI current endpoint when configured
+        const weatherApiKey = getWeatherApiKey();
+        if (weatherApiKey) {
+            try {
+                const resp = await axios.get(`${WEATHERAPI_BASE}/current.json`, {
+                    params: { key: weatherApiKey, q: `${lat},${lon}`, aqi: 'no' },
+                    timeout: 5000,
+                });
+                const uv = resp.data?.current?.uv;
+                if (typeof uv === 'number' && Number.isFinite(uv)) {
+                    return uv;
+                }
+            } catch {
+                // Fallback to 0 cleanly when unavailable
+            }
+        }
+
+        return 0;
     }
 
     // Get Air Quality Index
@@ -371,8 +399,9 @@ class WeatherService {
                 params: {
                     lat,
                     lon,
-                    appid: OWM_API_KEY,
+                    appid: getOwmKey(),
                 },
+                timeout: 5000,
             });
 
             return response.data.list[0]?.main?.aqi || null;
@@ -389,8 +418,9 @@ class WeatherService {
                 params: {
                     q: query,
                     limit: 5,
-                    appid: OWM_API_KEY,
+                    appid: getOwmKey(),
                 },
+                timeout: 5000,
             });
 
             return response.data.map((item: any) => ({
@@ -415,8 +445,9 @@ class WeatherService {
                     lat,
                     lon,
                     limit: 1,
-                    appid: OWM_API_KEY,
+                    appid: getOwmKey(),
                 },
+                timeout: 5000,
             });
 
             if (response.data.length === 0) return null;

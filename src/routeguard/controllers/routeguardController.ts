@@ -9,6 +9,24 @@ import { AuthRequest } from '../../types/index.js';
 
 export const planRoute = async (req: Request, res: Response): Promise<void> => {
   try {
+    const requestedMode = req.body?.travelMode ?? req.body?.mode;
+    if (
+      requestedMode !== undefined &&
+      requestedMode !== null &&
+      typeof requestedMode === 'string' &&
+      !['car', 'driving'].includes(requestedMode.toLowerCase())
+    ) {
+      res.status(400).json({
+        success: false,
+        error: {
+          code: 'UNSUPPORTED_TRAVEL_MODE',
+          message: `Travel mode '${requestedMode}' is not supported by the continuous driving router. Supported mode: car.`,
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
     const parseResult = RoutePlanRequestSchema.safeParse(req.body);
     if (!parseResult.success) {
       res.status(400).json({
@@ -74,6 +92,18 @@ export const geocode = async (req: Request, res: Response): Promise<void> => {
       data: results,
     });
   } catch (error: any) {
+    if (error instanceof RoutingError) {
+      res.status(error.statusCode).json({
+        success: false,
+        error: {
+          code: error.code,
+          message: error.message,
+          retryable: error.retryable,
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return;
+    }
     console.error('Geocode error:', error);
     res.status(500).json({
       success: false,

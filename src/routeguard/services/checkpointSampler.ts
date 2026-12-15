@@ -46,7 +46,7 @@ export function sampleRouteCheckpoints(
   }
 
   // Clamp interval between [4, 20] km per Blueprint §10
-  const clampedIntervalKm = Math.min(
+  const baseIntervalKm = Math.min(
     CHECKPOINT_SAMPLING.MAX_SPACING_KM,
     Math.max(CHECKPOINT_SAMPLING.MIN_SPACING_KM, intervalKm)
   );
@@ -167,7 +167,14 @@ export function sampleRouteCheckpoints(
     return { seconds: fraction * totalDurationSeconds, method: 'linear' };
   };
 
-  // 3. Determine target sampling distances
+  // 3. Determine target sampling distances (cap total checkpoints to 35 to prevent provider exhaustion)
+  const MAX_TOTAL_CHECKPOINTS = 35;
+  const maxIntermediateCount = MAX_TOTAL_CHECKPOINTS - 2; // reserve origin & destination
+  const effectiveIntervalKm =
+    totalKm > 0 && totalKm / baseIntervalKm > maxIntermediateCount
+      ? totalKm / (maxIntermediateCount + 0.5)
+      : baseIntervalKm;
+
   const targetDistances: number[] = [0]; // Origin anchor
 
   if (totalKm <= CHECKPOINT_SAMPLING.SHORT_ROUTE_THRESHOLD_KM) {
@@ -175,10 +182,10 @@ export function sampleRouteCheckpoints(
     targetDistances.push(totalKm / 2);
   } else {
     // Multi-checkpoint route
-    let currentDist = clampedIntervalKm;
-    while (currentDist < totalKm - clampedIntervalKm * 0.4) {
+    let currentDist = effectiveIntervalKm;
+    while (currentDist < totalKm - effectiveIntervalKm * 0.4 && targetDistances.length <= maxIntermediateCount) {
       targetDistances.push(currentDist);
-      currentDist += clampedIntervalKm;
+      currentDist += effectiveIntervalKm;
     }
   }
   targetDistances.push(totalKm); // Destination anchor
