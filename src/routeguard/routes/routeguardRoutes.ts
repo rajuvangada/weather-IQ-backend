@@ -1,12 +1,13 @@
 import { Router } from 'express';
-import { planRoute, geocode, saveTrip, getTrip, getPresets, getProviderStatus } from '../controllers/routeguardController.js';
+import { planRoute, geocode, saveTrip, getTrip, getPresets, getProviderStatus, explainRoute } from '../controllers/routeguardController.js';
 import { authenticate } from '../../middleware/auth.js';
 import { requireAdmin } from '../../middleware/roleGuard.js';
 
 const router = Router();
 
-// Route planning, geocoding & presets (publicly accessible for exploration)
+// Route planning, geocoding, grounded explanation & presets (publicly accessible for exploration)
 router.post('/plan', planRoute);
+router.post('/explain', explainRoute);
 router.get('/geocode', geocode);
 router.get('/presets', getPresets);
 router.get('/admin/providers', authenticate, requireAdmin, getProviderStatus);

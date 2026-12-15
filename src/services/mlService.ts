@@ -43,18 +43,40 @@ interface TrendResult {
 }
 
 class MLService {
-    private baseUrl: string;
+    private baseUrl: string | null;
     private timeout: number;
+    private unavailableUntilMs = 0;
+    private loggedUnconfigured = false;
 
     constructor() {
-        this.baseUrl = ML_SERVICE_URL;
-        this.timeout = 10000;
+        this.baseUrl = process.env.ML_SERVICE_URL?.trim() || null;
+        this.timeout = 3000;
+    }
+
+    private canCallMl(): boolean {
+        if (!this.baseUrl) {
+            if (!this.loggedUnconfigured && process.env.NODE_ENV !== 'test') {
+                this.loggedUnconfigured = true;
+                console.info('ML_SERVICE_URL not configured; heuristic ML enrichment disabled.');
+            }
+            return false;
+        }
+        return Date.now() >= this.unavailableUntilMs;
+    }
+
+    private markUnavailable(label: string, error: any): void {
+        const wasAvailable = Date.now() >= this.unavailableUntilMs;
+        this.unavailableUntilMs = Date.now() + 60_000;
+        if (wasAvailable && process.env.NODE_ENV !== 'test') {
+            console.warn(`ML ${label} unavailable (backing off 60s):`, error?.message || 'Connection refused');
+        }
     }
 
     /**
      * Check if ML service is available
      */
     async isAvailable(): Promise<boolean> {
+        if (!this.canCallMl()) return false;
         try {
             const response = await axios.get(`${this.baseUrl}/health`, { timeout: 2000 });
             return response.data.status === 'ok';
@@ -75,6 +97,8 @@ class MLService {
         const cached = await cache.get<TemperaturePrediction[]>(cacheKey);
         if (cached) return cached;
 
+        if (!this.canCallMl()) return null;
+
         try {
             const response = await axios.post(
                 `${this.baseUrl}/predict/temperature`,
@@ -89,7 +113,7 @@ class MLService {
             }
             return null;
         } catch (error: any) {
-            console.warn('ML temperature prediction unavailable:', error?.message || 'Connection refused');
+            this.markUnavailable('temperature prediction', error);
             return null;
         }
     }
@@ -105,6 +129,7 @@ class MLService {
         pressureChange?: number;
         tempChange?: number;
     }): Promise<SevereWeatherResult | null> {
+        if (!this.canCallMl()) return null;
         try {
             const response = await axios.post(
                 `${this.baseUrl}/predict/severe-weather`,
@@ -117,7 +142,7 @@ class MLService {
             }
             return null;
         } catch (error: any) {
-            console.warn('ML severe weather prediction unavailable:', error?.message || 'Connection refused');
+            this.markUnavailable('severe weather prediction', error);
             return null;
         }
     }

@@ -4,6 +4,8 @@ import { routeguardService } from '../services/routeguardService.js';
 import { geocodingService } from '../services/geocodingService.js';
 import { RoutingError } from '../services/osrmService.js';
 import { forecastRegistry } from '../services/forecastProvider.js';
+import { groundedAiService, parseExplainRouteInput } from '../services/groundedAiService.js';
+import { cache } from '../../config/redis.js';
 import { successResponse, errorResponse } from '../../utils/helpers.js';
 import { AuthRequest } from '../../types/index.js';
 
@@ -207,6 +209,64 @@ export const getProviderStatus = async (_req: Request, res: Response): Promise<v
       error: {
         code: 'PROVIDER_STATUS_ERROR',
         message: error.message || 'Failed to retrieve provider status',
+        timestamp: new Date().toISOString(),
+      },
+    });
+  }
+};
+
+export const explainRoute = async (req: Request, res: Response): Promise<void> => {
+  try {
+    let payload: unknown = req.body;
+
+    if (req.body?.planId && req.body?.routeId && !req.body?.route) {
+      const snapshot = await cache.get<any>(`plan:${String(req.body.planId)}`).catch(() => null);
+      const matched = snapshot?.routes?.find((r: any) => r.id === req.body.routeId);
+      if (!matched) {
+        res.status(404).json({
+          success: false,
+          error: {
+            code: 'PLAN_ROUTE_NOT_FOUND',
+            message: 'Route plan snapshot expired or route not found for explanation.',
+            timestamp: new Date().toISOString(),
+          },
+        });
+        return;
+      }
+      payload = {
+        travelMode: req.body.travelMode === 'bike' ? 'bike' : 'car',
+        alternativeCount: Array.isArray(snapshot.routes) ? snapshot.routes.length : 1,
+        route: matched,
+        officialAlerts: Array.isArray(req.body.officialAlerts) ? req.body.officialAlerts : [],
+        incidents: Array.isArray(req.body.incidents) ? req.body.incidents : [],
+      };
+    }
+
+    const parsedData = parseExplainRouteInput(payload);
+    if (!parsedData) {
+      res.status(400).json({
+        success: false,
+        error: {
+          code: 'VALIDATION_FAILED',
+          message: 'Invalid route explanation input payload',
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return;
+    }
+
+    const explanation = await groundedAiService.explainRoute(parsedData);
+    res.status(200).json({
+      success: true,
+      data: explanation,
+    });
+  } catch (error: any) {
+    console.error('RouteGuard explainRoute error:', error);
+    res.status(500).json({
+      success: false,
+      error: {
+        code: 'EXPLANATION_ERROR',
+        message: error.message || 'Failed to generate route explanation',
         timestamp: new Date().toISOString(),
       },
     });
