@@ -411,58 +411,147 @@ class WeatherService {
         }
     }
 
-    // Search locations by name
+    // Search locations by name (OpenWeatherMap primary + Nominatim OSM fallback)
     async searchLocations(query: string): Promise<GeocodingResult[]> {
         try {
-            const response = await axios.get(API_ENDPOINTS.OPENWEATHERMAP.GEO_DIRECT, {
+            const owmKey = getOwmKey();
+            if (owmKey) {
+                const response = await axios.get(API_ENDPOINTS.OPENWEATHERMAP.GEO_DIRECT, {
+                    params: {
+                        q: query,
+                        limit: 5,
+                        appid: owmKey,
+                    },
+                    timeout: 5000,
+                });
+
+                if (Array.isArray(response.data) && response.data.length > 0) {
+                    return response.data.map((item: any) => ({
+                        name: item.name,
+                        city: item.name,
+                        state: item.state,
+                        country: item.country,
+                        latitude: item.lat,
+                        longitude: item.lon,
+                    }));
+                }
+            }
+        } catch (error) {
+            console.warn('OWM location search failed, falling back to Nominatim:', error instanceof Error ? error.message : error);
+        }
+
+        try {
+            const nomRes = await axios.get('https://nominatim.openstreetmap.org/search', {
                 params: {
                     q: query,
+                    format: 'json',
+                    addressdetails: 1,
                     limit: 5,
-                    appid: getOwmKey(),
                 },
-                timeout: 5000,
+                headers: {
+                    'User-Agent': 'WeatherIQ/1.0 (station-search)',
+                },
+                timeout: 6000,
             });
 
-            return response.data.map((item: any) => ({
-                name: item.name,
-                city: item.name,
-                state: item.state,
-                country: item.country,
-                latitude: item.lat,
-                longitude: item.lon,
-            }));
+            if (!Array.isArray(nomRes.data)) return [];
+
+            return nomRes.data
+                .map((item: any) => {
+                    const addr = item.address || {};
+                    const city =
+                        addr.city ||
+                        addr.town ||
+                        addr.village ||
+                        addr.municipality ||
+                        addr.county ||
+                        item.name ||
+                        (typeof item.display_name === 'string' ? item.display_name.split(',')[0].trim() : query);
+                    const state = addr.state || addr.region || undefined;
+                    const country = addr.country_code
+                        ? String(addr.country_code).toUpperCase()
+                        : addr.country || '';
+                    return {
+                        name: item.name || city,
+                        city,
+                        state,
+                        country,
+                        latitude: Number(item.lat),
+                        longitude: Number(item.lon),
+                    };
+                })
+                .filter((r: GeocodingResult) => Number.isFinite(r.latitude) && Number.isFinite(r.longitude));
         } catch (error) {
-            console.error('Location search failed:', error);
+            console.error('Nominatim location search failed:', error);
             return [];
         }
     }
 
-    // Reverse geocoding
+    // Reverse geocoding (OpenWeatherMap primary + Nominatim OSM fallback)
     async reverseGeocode(lat: number, lon: number): Promise<GeocodingResult | null> {
         try {
-            const response = await axios.get(API_ENDPOINTS.OPENWEATHERMAP.GEO_REVERSE, {
+            const owmKey = getOwmKey();
+            if (owmKey) {
+                const response = await axios.get(API_ENDPOINTS.OPENWEATHERMAP.GEO_REVERSE, {
+                    params: {
+                        lat,
+                        lon,
+                        limit: 1,
+                        appid: owmKey,
+                    },
+                    timeout: 5000,
+                });
+
+                if (Array.isArray(response.data) && response.data.length > 0) {
+                    const item = response.data[0];
+                    return {
+                        name: item.name,
+                        city: item.name,
+                        state: item.state,
+                        country: item.country,
+                        latitude: item.lat,
+                        longitude: item.lon,
+                    };
+                }
+            }
+        } catch (error) {
+            console.warn('OWM reverse geocode failed, falling back to Nominatim:', error instanceof Error ? error.message : error);
+        }
+
+        try {
+            const nomRes = await axios.get('https://nominatim.openstreetmap.org/reverse', {
                 params: {
                     lat,
                     lon,
-                    limit: 1,
-                    appid: getOwmKey(),
+                    format: 'json',
+                    addressdetails: 1,
                 },
-                timeout: 5000,
+                headers: {
+                    'User-Agent': 'WeatherIQ/1.0 (station-reverse)',
+                },
+                timeout: 6000,
             });
-
-            if (response.data.length === 0) return null;
-
-            const item = response.data[0];
+            const item = nomRes.data;
+            if (!item || item.error) return null;
+            const addr = item.address || {};
+            const city =
+                addr.city ||
+                addr.town ||
+                addr.village ||
+                addr.municipality ||
+                addr.county ||
+                item.name ||
+                'Detected Location';
             return {
-                name: item.name,
-                city: item.name,
-                state: item.state,
-                country: item.country,
-                latitude: item.lat,
-                longitude: item.lon,
+                name: item.name || city,
+                city,
+                state: addr.state || addr.region || undefined,
+                country: addr.country_code ? String(addr.country_code).toUpperCase() : addr.country || '',
+                latitude: Number(item.lat ?? lat),
+                longitude: Number(item.lon ?? lon),
             };
         } catch (error) {
-            console.error('Reverse geocoding failed:', error);
+            console.error('Nominatim reverse geocoding failed:', error);
             return null;
         }
     }
